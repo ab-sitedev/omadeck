@@ -121,6 +121,10 @@ pub struct Live {
     finished_rx: mpsc::Receiver<(u64, u8)>,
     /// State keys answering a press, until when: their faces are painted at once.
     urgent: HashMap<u8, Instant>,
+    /// When a state key answering a press was pressed, and when its action finished (logged).
+    presses: HashMap<u8, (Instant, Option<Instant>)>,
+    /// The state each state key last showed on the deck.
+    shown: HashMap<u8, String>,
 }
 
 impl Live {
@@ -156,6 +160,8 @@ impl Live {
             finished_tx,
             finished_rx,
             urgent: HashMap::new(),
+            presses: HashMap::new(),
+            shown: HashMap::new(),
         }
     }
 
@@ -165,6 +171,7 @@ impl Live {
     pub fn after(&mut self, i: u8, now: Instant) -> Option<action::Done> {
         let r = self.running.get(&i).filter(|r| !r.source.states.is_empty())?;
         self.urgent.insert(i, now + PRESS_LIMIT);
+        self.presses.insert(i, (now, None));
         let (tx, id) = (self.finished_tx.clone(), r.id);
         Some(Box::new(move || {
             let _ = tx.send((id, i));
@@ -291,9 +298,14 @@ impl Live {
                 log::debug!("key {i}: action finished; asking its source to report");
                 r.handle.refresh();
                 self.urgent.insert(i, now + ANSWER_WINDOW);
+                if let Some((_, finished)) = self.presses.get_mut(&i) {
+                    finished.get_or_insert(now);
+                }
             }
         }
         self.urgent.retain(|i, until| *until > now && self.running.contains_key(i));
+        let urgent = &self.urgent;
+        self.presses.retain(|i, _| urgent.contains_key(i));
         for m in self.rx.try_iter() {
             // A face from a source that has since been stopped or replaced is stale.
             let Some(r) = self.running.get(&m.index).filter(|r| r.id == m.id) else { continue };
@@ -371,6 +383,9 @@ impl Live {
         let live = view(&self.running, &self.sched, &self.memory, &self.page, i);
         let clock = self.anim.clock(i, now);
         let (img, next) = self.art.render_at(r, key, live, style, size, pressed, clock);
+        if let Some(state) = live.filter(|v| !v.source.states.is_empty()).and_then(|v| v.face.state.clone()) {
+            self.log_state(i, state, now);
+        }
         self.painted(i, now);
         self.last_painted.insert(i, now);
         // Granted writes were taken from the budget already; the rest (presses, page changes)
@@ -383,6 +398,25 @@ impl Live {
         let gap = anim::frame_gap(key.and_then(|k| art::key_max_fps(k).ok().flatten()));
         self.anim.drawn(i, now, next, gap);
         img
+    }
+
+    /// Log (at debug) a state key showing a new state, and how long that took.
+    fn log_state(&mut self, i: u8, state: String, now: Instant) {
+        if self.shown.get(&i) == Some(&state) {
+            return;
+        }
+        let ms = |t: Instant| now.saturating_duration_since(t).as_secs_f64() * 1000.0;
+        let reported = self.memory.get(&(self.page.clone(), i)).map_or(0.0, |m| ms(m.at));
+        match self.presses.get(&i) {
+            Some((pressed, finished)) => log::debug!(
+                "key {i}: shows “{state}” {:.1} ms after the press ({} ms after its action finished, {reported:.1} ms \
+                 after its source reported it)",
+                ms(*pressed),
+                finished.map_or("not yet".into(), |f| format!("{:.1}", ms(f))),
+            ),
+            None => log::debug!("key {i}: shows “{state}” {reported:.1} ms after its source reported it"),
+        }
+        self.shown.insert(i, state);
     }
 
     /// Draw key `i` as it is now, without counting it as painted (for a snapshot).
