@@ -11,6 +11,8 @@ mod cpu;
 mod gpu;
 mod ram;
 mod ticker;
+#[cfg(test)]
+mod watchers;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
