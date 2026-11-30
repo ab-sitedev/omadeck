@@ -80,6 +80,11 @@ SKIP_BUILD=1 scripts/install.sh   # after `cargo build --release --locked`; or o
                                   # rewrites the unit, and restarts omadeckd.
 ```
 
+**Config backups**: before changing the real `~/.config/omadeck/config.toml`, copy it to
+`~/.local/state/omadeck/backups/config-<UTC timestamp>[-<what-comes-next>].toml`, e.g.
+`config-2026-11-30T045821Z-before-gpu-ram-clock.toml` (`date -u +%Y-%m-%dT%H%M%SZ`). Never
+leave a backup in `/tmp` or a scratchpad; they get wiped.
+
 Only one program can own the deck. To run a dev build in the foreground:
 
 ```bash
