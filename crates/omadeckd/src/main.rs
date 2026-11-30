@@ -192,6 +192,9 @@ fn run() -> Result<()> {
     let mut last_scan: Option<Instant> = None;
     let mut reload_at: Option<Instant> = None;
     let mut scan_log = ScanLog::default();
+    // When the last button read returned: a press that comes while the loop is busy elsewhere
+    // waits until the next read, so this bounds press-to-paint latency (logged at debug).
+    let mut last_read = Instant::now();
 
     log::info!("omadeckd {} ready; config {}", env!("CARGO_PKG_VERSION"), paths::config_file().display());
 
@@ -327,13 +330,24 @@ fn run() -> Result<()> {
         };
 
         // Wake in time for the next live key that's due, if that's sooner.
-        match d.reader.read(Some(live.wait(Instant::now(), READ_TIMEOUT))) {
+        let away = last_read.elapsed();
+        let read = d.reader.read(Some(live.wait(Instant::now(), READ_TIMEOUT)));
+        last_read = Instant::now();
+        match read {
             Ok(updates) => {
                 for u in updates {
                     match u {
                         DeviceStateUpdate::ButtonDown(i) => {
                             pressed.insert(i);
                             paint(d, &cfg, nav.current(), &mut renderer, &mut live, i, true);
+                            let painted = last_read.elapsed();
+                            log::debug!(
+                                "key {i} down: painted {:.2} ms after the read; the loop was busy {:.2} ms before \
+                                 it, so at most {:.2} ms from press to paint",
+                                ms(painted),
+                                ms(away),
+                                ms(away + painted)
+                            );
                             hub.publish(Event::KeyDown { index: i, page: nav.current().map(str::to_string) });
                             let k = cfg.key(nav.current(), i);
                             if let Some(missed) = hold.press(i, k.and_then(|k| k.on_release.as_ref())) {
@@ -403,6 +417,10 @@ fn run() -> Result<()> {
     }
     hub.shutdown();
     Ok(())
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
 }
 
 /// Run key `i`'s action, reporting a failure to the log and the configurator. Hyprland actions
@@ -511,11 +529,12 @@ fn paint_due(d: &Deck, cfg: &Config, page: Option<&str>, renderer: &mut Renderer
     if due.is_empty() {
         return;
     }
-    log::debug!("live repaint: keys {due:?}");
+    let start = Instant::now();
     let res = due.iter().try_for_each(|&i| write_key(d, cfg, page, renderer, live, i, held.contains(&i)));
     if let Err(e) = res.and_then(|_| Ok(d.dev.flush()?)) {
         log::warn!("live repaint: {e}");
     }
+    log::debug!("live repaint: keys {due:?} in {:.2} ms", ms(start.elapsed()));
 }
 
 fn write_key(

@@ -228,7 +228,8 @@ one sample per pixel column.
 - `shot.rs` (new): draws a page to a PNG from the daemon's own state, for `snapshot`.
 - `ipc.rs` hook: one `Command::Snapshot { path, page }`. An older daemon ignores it (unknown
   commands are skipped), and the client falls back after 2 s.
-- `main.rs` hooks: `set_deck` on connect (also skips live keys past the deck's last key), the art refresh on reload, the `Snapshot` command,
+- `main.rs` hooks: debug logs of each press's paint latency (with how long the loop was busy
+  before reading it) and of each live repaint's duration; `set_deck` on connect (also skips live keys past the deck's last key), the art refresh on reload, the `Snapshot` command,
   and `snapshot` asking the daemon first.
 
 ## Tests
@@ -273,6 +274,20 @@ one sample per pixel column.
   frames): after 76 s the daemon-drawn snapshot (102 ms) shows a full GPU graph at 99 % and
   71 °C (below warn, so the accent). 12 s after the load stopped: the graph steps down to 0 % at
   the right edge, 53 °C. Weather and time keys unchanged. ✅ (2026-11-30)
-- Not yet run: a GIF key on the deck under `RUST_LOG=omadeckd=debug` (frames at its own delays,
-  stopping when the page is left); a key press while 8+ keys animate; the GPU temp gauge
-  actually crossing 75 °C.
+- GPU temp limits from `nvidia-smi -q -d TEMPERATURE` (RTX 3060 Ti): target 83 °C, max
+  operating 93 °C, slowdown 95 °C, shutdown 98 °C. The Stats gauge now uses `warn = 0.8`
+  (80 °C, under the target) and `crit = 0.92` (92 °C, under max operating and slowdown). ✅
+  (2026-11-30)
+- Both alert colours on the deck: the CPU spark set to `warn = 0.02`, `crit = 0.05` for a
+  minute of CPU bursts. The daemon-drawn snapshot has 938 pixels of the theme's red
+  `#ff5f4a` and 108 of its yellow `#ffc27a` in that key; config restored byte for byte. ✅
+- A GIF on the deck (`icons/orbit.gif`, 8 frames: 600 ms then 7 × 100 ms) on Stats key 7, with
+  `RUST_LOG=omadeckd=debug`: over 10 s, 64 repaints of key 7, gaps 99–101 ms (56) and
+  600–601 ms (7), i.e. its own delays. After switching to Home: no repaint of it after the
+  `page: Home` line. ✅
+- Press latency with 8 keys animating (the same GIF on keys 0–7 of a scratch page, frames all
+  due together): the budget spreads each frame's 8 writes as 4 at once then one per 8.3 ms;
+  the longest repaint turn was 1.23 ms. Over 77 real presses on all 8 keys, the debug log's
+  bound (loop busy before the read + paint after it) was median 1.02 ms, p95 1.38 ms,
+  **worst 2.84 ms** from press to painted ring. ✅
+- Not yet run: the GPU temp gauge crossing 80 °C on the deck.

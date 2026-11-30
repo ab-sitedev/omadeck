@@ -62,7 +62,7 @@ Keep this list current; it's what to look at when a rebase conflicts.
 | `crates/omadeck-core/src/lib.rs` | `pub mod live;`, `pub mod art;` |
 | `crates/omadeck-core/src/render.rs` | `pressed`, `icon`, `glyph`, `draw_line`, `draw_block` and `solid` are `pub(crate)` (visibility only); a `#[cfg(test)] Renderer::bare()` |
 | `crates/omadeck-core/src/ipc.rs` | `Command::Snapshot { path, page }` (older daemons skip it) |
-| `crates/omadeckd/src/main.rs` | `mod anim; mod live; mod sched; mod shot;`; the `Snapshot` command; `snapshot` asks the daemon first and lays keys out with `shot::compose`; `set_deck` on connect; a `Live` passed to the paint functions; `reconcile` on reload and page change; `set_active` on connect/disconnect; `pump` + `paint_due` each turn; the button read waits `live.wait(…)` instead of a fixed 100 ms; a `pressed` set; live faces in `snapshot` |
+| `crates/omadeckd/src/main.rs` | `mod anim; mod live; mod sched; mod shot;`; the `Snapshot` command; `snapshot` asks the daemon first and lays keys out with `shot::compose`; `set_deck` on connect; debug logs of press-to-paint latency and live-repaint time; a `Live` passed to the paint functions; `reconcile` on reload and page change; `set_active` on connect/disconnect; `pump` + `paint_due` each turn; the button read waits `live.wait(…)` instead of a fixed 100 ms; a `pressed` set; live faces in `snapshot` |
 | `crates/omadeckd/Cargo.toml`, `Cargo.lock` | `libc` (already in the lock; used to signal a command's process group); dev-dependency `elgato-streamdeck` (already in the lock; `examples/frame-budget.rs`) |
 
 Fork-only files: `FORK.md`, `CLAUDE.md`, `docs/design/live-keys.md`,
