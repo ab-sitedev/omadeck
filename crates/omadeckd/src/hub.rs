@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use anyhow::{Context, Result};
 use omadeck_core::ipc::{self, Command, Event};
 
+mod faces;
+
 pub struct Hub {
     path: PathBuf,
     inner: Arc<Mutex<Inner>>,
@@ -27,10 +29,12 @@ struct Client {
     queue: mpsc::SyncSender<String>,
     /// Shut down to unblock the writer and tell the window it was dropped.
     stream: UnixStream,
+    /// Fork: the page whose live faces the window asked for (`docs/design/live-editor.md`).
+    faces: faces::Watch,
 }
 
 impl Client {
-    fn open(stream: UnixStream, hello: String) -> Option<Self> {
+    fn open(stream: UnixStream, hello: String, faces: faces::Watch) -> Option<Self> {
         let (queue, lines) = mpsc::sync_channel::<String>(QUEUE);
         let mut writer = stream.try_clone().ok()?;
         std::thread::Builder::new()
@@ -45,7 +49,7 @@ impl Client {
             })
             .ok()?;
         queue.try_send(hello).ok()?;
-        Some(Self { queue, stream })
+        Some(Self { queue, stream, faces })
     }
 
     /// False when the window is gone or too far behind.
@@ -79,10 +83,13 @@ impl Hub {
         let shared = inner.clone();
         std::thread::Builder::new().name("ipc".into()).spawn(move || {
             for stream in listener.incoming().flatten() {
+                let watch = faces::Watch::default();
                 if let Ok(reader) = stream.try_clone() {
                     let tx = tx.clone();
+                    let watch = watch.clone();
                     let _ = std::thread::Builder::new().name("ipc-client".into()).spawn(move || {
                         for cmd in ipc::commands(reader) {
+                            faces::note(&cmd, &watch);
                             if tx.send(cmd).is_err() {
                                 break;
                             }
@@ -91,7 +98,7 @@ impl Hub {
                 }
                 let mut g = shared.lock().unwrap();
                 let hello = g.status.to_line() + &g.page.to_line();
-                if let Some(c) = Client::open(stream, hello) {
+                if let Some(c) = Client::open(stream, hello, watch) {
                     g.clients.push(c);
                 }
             }
@@ -126,11 +133,11 @@ mod tests {
     use std::io::{BufRead, BufReader, Read};
     use std::time::{Duration, Instant};
 
-    fn socket(name: &str) -> PathBuf {
+    pub(super) fn socket(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("omadeck-test-{}-{name}.sock", std::process::id()))
     }
 
-    fn wait_for_clients(hub: &Hub, n: usize) {
+    pub(super) fn wait_for_clients(hub: &Hub, n: usize) {
         let deadline = Instant::now() + Duration::from_secs(2);
         while hub.inner.lock().unwrap().clients.len() != n {
             assert!(Instant::now() < deadline, "client never registered");

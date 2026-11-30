@@ -93,6 +93,15 @@ impl Scheduler {
             .fold(cap, Duration::min)
     }
 
+    /// Count every key as never drawn, so each is due at once: a configurator window just
+    /// asked for the faces (`docs/design/live-editor.md`).
+    pub fn unpaint(&mut self) {
+        for s in self.keys.values_mut() {
+            s.painted = None;
+            s.painted_at = None;
+        }
+    }
+
     /// Forget keys for which `keep` is false (their source stopped).
     pub fn retain(&mut self, mut keep: impl FnMut(u8) -> bool) {
         self.keys.retain(|i, _| keep(*i));

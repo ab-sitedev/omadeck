@@ -274,6 +274,7 @@ fn run() -> Result<()> {
                         shot::save(img, &path);
                     }
                 }
+                Command::WatchFaces { .. } => live.resend_faces(),
             }
         }
         if let Some(page) = show {
@@ -297,6 +298,7 @@ fn run() -> Result<()> {
         if let Some(d) = &deck {
             paint_due(d, &cfg, nav.current(), &mut renderer, &mut live, &pressed);
         }
+        live::feed::publish(&hub, &mut live, &cfg);
 
         let Some(d) = &deck else {
             if last_scan.is_none_or(|t| t.elapsed() >= SCAN_INTERVAL) {

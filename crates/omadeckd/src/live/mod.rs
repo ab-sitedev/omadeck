@@ -8,6 +8,7 @@
 mod clock;
 mod command;
 mod cpu;
+pub mod feed;
 mod gpu;
 mod ram;
 mod ticker;
@@ -125,6 +126,9 @@ pub struct Live {
     presses: HashMap<u8, (Instant, Option<Instant>)>,
     /// The state each state key last showed on the deck.
     shown: HashMap<u8, String>,
+    /// Faces for configurator windows, at most one per key per [`feed::GAP`]
+    /// (`docs/design/live-editor.md`).
+    feed: Scheduler,
 }
 
 impl Live {
@@ -162,6 +166,7 @@ impl Live {
             urgent: HashMap::new(),
             presses: HashMap::new(),
             shown: HashMap::new(),
+            feed: Scheduler::default(),
         }
     }
 
@@ -257,6 +262,7 @@ impl Live {
         });
         let running = &self.running;
         self.sched.retain(|i| running.contains_key(&i));
+        self.feed.retain(|i| running.contains_key(&i));
         for (i, source) in wanted {
             if self.running.contains_key(&i) {
                 continue;
@@ -275,6 +281,7 @@ impl Live {
                         // Coming back after a pause: the graph gets the time away as a gap.
                         m.history.catch_up(Instant::now());
                         self.sched.offer_rev(i, m.face.clone(), rev(&source, &m.history), source.min_gap());
+                        self.feed.offer_rev(i, m.face.clone(), m.history.rev(), feed::GAP);
                     }
                     self.running.insert(i, Running { id, source, handle });
                 }
@@ -323,6 +330,7 @@ impl Live {
                 memo.history.push(m.at, p);
             }
             self.sched.offer_rev(m.index, m.face.clone(), rev(&r.source, &memo.history), r.source.min_gap());
+            self.feed.offer_rev(m.index, m.face.clone(), memo.history.rev(), feed::GAP);
             memo.source = r.source.clone();
             memo.face = m.face;
             memo.at = m.at;
@@ -485,10 +493,10 @@ mod tests {
     /// A `Live` whose sources don't run: each start is recorded, and its sink kept so the test
     /// can send faces as that source.
     /// Each start: the key, its sink, and when the key last reported.
-    type Started = Rc<RefCell<Vec<(u8, Sink, Option<Instant>)>>>;
+    pub(super) type Started = Rc<RefCell<Vec<(u8, Sink, Option<Instant>)>>>;
 
     /// Like `fake_offline`, with a deck connected.
-    fn fake() -> (Live, Started) {
+    pub(super) fn fake() -> (Live, Started) {
         let (mut live, started) = fake_offline();
         live.active = true;
         (live, started)
@@ -504,13 +512,13 @@ mod tests {
         (live, started)
     }
 
-    fn config(src: &str) -> Config {
+    pub(super) fn config(src: &str) -> Config {
         Config::parse(src).unwrap()
     }
 
-    const CPU_ON_3: &str = "[[key]]\nindex = 3\nlabel = \"CPU\"\n[key.source]\ntype = \"cpu\"\n";
+    pub(super) const CPU_ON_3: &str = "[[key]]\nindex = 3\nlabel = \"CPU\"\n[key.source]\ntype = \"cpu\"\n";
 
-    fn text(t: &str) -> LiveFace {
+    pub(super) fn text(t: &str) -> LiveFace {
         LiveFace { text: Some(t.into()), ..Default::default() }
     }
 
@@ -690,13 +698,13 @@ mod tests {
     }
 
     /// Send a face as the source started `n`-th, sampled at `at`.
-    fn send_at(started: &Started, n: usize, face: LiveFace, at: Instant) {
+    pub(super) fn send_at(started: &Started, n: usize, face: LiveFace, at: Instant) {
         let s = started.borrow();
         let sink = &s[n].1;
         sink.tx.send(Msg { id: sink.id, index: sink.index, face, at }).unwrap();
     }
 
-    fn progress(p: f32) -> LiveFace {
+    pub(super) fn progress(p: f32) -> LiveFace {
         LiveFace { text: Some(format!("{:.0}%", p * 100.0)), progress: Some(p), ..Default::default() }
     }
 
