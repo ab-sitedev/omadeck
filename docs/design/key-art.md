@@ -209,9 +209,12 @@ one sample per pixel column.
   `load_icon`, delays, loop count, limits) and `Frames::at(clock) -> (frame, time left)`.
 - `KeyArt`: renders a key through upstream's `Renderer` (font, glyph, icon, theme), adding the
   live face, display style, threshold colours and GIF frame. A key with nothing of this draws
-  exactly as `Renderer::render` does. `render(…, clock) -> (image, Next)`, where `Next` says
-  when the picture changes by itself (`Still`, `Frame(after)`, `Decoding`). It owns the GIF
-  frame cache (decoded on a thread, `poll` collects them) and the base-layer cache.
+  exactly as `Renderer::render` does. `render_at(…, clock) -> (image, Next)`, where `Next`
+  says when the picture changes by itself (`Still`, `Frame(after)`, `Decoding`). It owns the
+  GIF frame cache (decoded on a thread, `poll` collects them, `refresh` drops changed files),
+  the base-layer cache (keyed by everything drawn into it, at most 256 looks, cleared by
+  `refresh` on every reload) and a `draw::GaugeRing` per key size. A GIF frame goes on top of
+  a base drawn without the picture. `key_max_fps` reads a key's own `max_fps`.
 - `render.rs` hooks: `draw_block` becomes `pub(crate)` like the other helpers, and a
   `#[cfg(test)]` constructor that doesn't read the machine's fonts or theme.
 
