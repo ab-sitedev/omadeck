@@ -1,7 +1,9 @@
 # State keys
 
 **Status:** fork feature (ab-sitedev/omadeck), not in upstream · builds on
-[live keys](live-keys.md) and [key art](key-art.md) · **Done:** (in progress)
+[live keys](live-keys.md) and [key art](key-art.md) · **Done:** `[key.states]`, re-reading after
+an action, mute / microphone / night light watchers · **Next:** a "State" section in the
+configurator's key editor
 
 ## Why
 
@@ -124,8 +126,9 @@ Every long-running command now gets a pipe on **stdin** (it used to be `/dev/nul
 daemon writes a newline to it when it wants a fresh reading: after a state key's action
 finishes. A watcher answers by printing its state, even if it hasn't changed, so the daemon
 knows the answer arrived. A command that never reads stdin is unaffected: the writes don't
-block, and are dropped if the pipe is full. An interval command is run at once instead
-(unless a run is in progress). Native sources ignore the request.
+block, and are dropped if the pipe is full. An interval command is run at once instead, or
+straight after the run in progress if there is one (several requests during a run make one
+more run). Native sources ignore the request.
 
 The scripts also run under an older omadeckd, where stdin is `/dev/null`: a read that hits
 end-of-file falls back to sleeping.
@@ -212,13 +215,93 @@ draws the configured face.
 - `live/command.rs`: a long-running command's stdin is a non-blocking pipe; `refresh` writes
   a newline. An interval command's supervisor wakes on a refresh and runs at once.
 - `main.rs` hook: `fire` takes the `done` from `live.after(i)` for press and release actions.
+- With `RUST_LOG=omadeckd=debug`, each time a state key shows a new state the journal says how
+  long after its source reported it, and after a press, how long after the press and after
+  the action finished. That's where the manual check's numbers come from.
+
+## Departures from the brief
+
+- **No implicit background for a state.** The brief suggested a state's `background` default
+  to the theme's alert/accent colour. A default like that would also colour `off` (and every
+  other state) unless each one opted out, and singling out a state named `on` wouldn't be
+  generic. Instead a state names a theme colour (`background = "error"`), and unset settings
+  keep the key's own. No hex is hardcoded anywhere: the Home keys use `error` and `warning`.
+- **The mute watcher reads the sink the key toggles,** not `@DEFAULT_AUDIO_SINK@` as in the
+  brief's example: Omarchy's mute toggles the sink `omarchy-audio-output-sink` resolves. It
+  also counts a muted default sink as muted, since either one silences the output.
+- **One script for output and microphone:** `mute-watch.sh input` instead of a second script.
+- **Long-running commands' stdin is now a pipe**, not `/dev/null`. That's how "re-read now"
+  reaches a script, and it applies to every long-running command source (`nvidia-smi` for
+  `gpu` keeps `/dev/null`).
+- **Night light has only an `on` table on the deck.** Off is the key as configured (the moon in
+  the accent colour), which also exercises rule 2.
+- **Outside changes still wait for the loop's tick** (rule 10): up to 100 ms after the source
+  reports, since a face can't wake the button read. Setting `max_fps = 15` on a state key's
+  source makes the loop look every 33 ms instead.
+- **The watcher tests run `bash`** (the scripts need `read -t`) and stand-in `pactl`/`hyprctl`
+  shell scripts, beyond `docs/TESTING.md`'s "`sh`, `true`, `sleep`". The stand-ins only read
+  files the test writes, so nothing real is touched.
 
 ## Tests
 
 | Test | Rule |
 |------|------|
-| (filled in as they're written) | |
+| core `live/state`: `a_key_without_states_has_none`, `each_state_table_is_read_by_name`, `a_state_overlays_only_what_it_sets`, `a_state_icon_wins_over_its_glyph_and_a_glyph_replaces_the_keys_icon`, `a_state_label_is_shown_even_if_the_key_hides_its_own` | 1, 3 |
+| core `live/state`: `state_colours_can_name_the_theme_or_be_hex`, `a_coloured_state_without_a_label_colour_gets_one_that_reads` | 4 |
+| core `live/state`: `a_malformed_state_table_is_an_error_that_names_the_setting`, `settings_a_state_does_not_know_are_ignored` | 5 |
+| core `live`: `a_line_can_name_a_state_alone_or_with_other_fields`, `a_sources_states_are_read_from_the_key` | line protocol, 1 |
+| core `live`: `states_survive_a_save_unchanged`, `a_malformed_states_table_makes_the_key_draw_as_configured` | 5 |
+| core `live`: `changing_only_the_states_keeps_the_same_feed` | 6 |
+| core `art`: `a_state_key_is_drawn_as_upstream_draws_the_key_in_that_state`, `the_rest_of_a_live_face_is_drawn_over_its_state` | 1 |
+| core `art`: `an_unknown_or_missing_state_draws_the_key_as_configured` | 2 |
+| core `art`: `state_colours_follow_the_theme_or_its_absence` | 4 |
+| core `action/then`: `done_is_called_when_the_started_process_exits_not_when_run_returns`, `an_action_that_starts_nothing_is_done_at_once`, `an_action_that_fails_is_still_done`, `a_spawn_outside_run_then_has_no_done` | 8 |
+| `worker`: `a_queued_action_says_when_it_has_run` | 8 (Hyprland) |
+| `live`: `only_a_state_keys_action_is_followed_up`, `when_a_state_keys_action_finishes_its_source_is_asked_to_report`, `an_action_that_finishes_after_its_source_was_replaced_asks_nothing` | 8 |
+| `live`: `a_state_keys_answer_to_a_press_is_painted_at_once_whatever_its_cap`, `the_loop_looks_often_while_a_state_key_waits_for_its_answer_then_settles`, `an_action_that_never_finishes_stops_hurrying_the_loop` | 7, 9 |
+| `live`: `changing_only_a_keys_states_does_not_restart_its_source` | 6 |
+| `sched`: `a_hurried_key_is_painted_at_once_whatever_its_cap`, `hurrying_an_up_to_date_key_does_not_spin_the_loop` | 9 |
+| `live/command`: `a_long_running_command_is_asked_to_report_with_a_line_on_stdin`, `an_interval_command_asked_to_report_runs_at_once`, `an_interval_command_asked_during_a_run_runs_again_when_it_ends`, `an_interval_command_gets_no_requests_on_stdin` | asking a source |
+| `live/command`: `asking_a_command_that_never_reads_its_stdin_does_not_block` | 11 |
+| `live/watchers`: `the_night_light_watcher_says_on_below_6000_k`, `the_night_light_watcher_reads_a_failed_query_as_off`, `the_night_light_watcher_reports_only_changes_unless_asked`, `the_night_light_watcher_answers_a_request_at_once`, `the_night_light_watcher_still_polls_with_no_one_to_ask_it` | night light watcher, 10 |
+| `live/watchers`: `the_mute_watcher_follows_the_sink_omarchy_controls_by_its_events`, `the_mute_watcher_counts_a_muted_default_sink_as_muted`, `the_mute_watcher_ignores_events_that_are_not_about_sinks`, `the_mute_watcher_answers_a_request_even_without_a_change`, `the_mute_watcher_says_unknown_when_it_cannot_tell` | mute watcher, 10 |
+| `live/watchers`: `the_microphone_watcher_follows_the_default_source` | microphone watcher |
 
 ## Manual checks
 
-(Filled in when run on the deck.)
+Run on a Stream Deck MK.2 (2026-11-30), theme Starship, with the Home config in "What it looks
+like" (night light: `on` only, `background = "warning"`). Times come from the daemon's debug
+log ("key N: shows … after the press") and, for changes made outside the deck, from
+`date +%s.%3N` before the command against the journal's timestamp of that line.
+
+- **From the deck** ✅ (four presses on the hardware):
+
+  | Key | Press → pressed ring | Press → new state on the key | Action finished → new state |
+  |-----|----------------------|------------------------------|-----------------------------|
+  | Mute, on | 0.75 ms | **61 ms** | before it finished (the `pactl` event came first) |
+  | Mute, off | 0.62 ms | **51 ms** | before it finished |
+  | Night light, on | 0.75 ms | **130 ms** | 10 ms |
+  | Night light, off | 0.74 ms | **141 ms** | 11 ms |
+
+  Night light's 120–130 ms is `omarchy-toggle-nightlight` itself. Every new face was painted
+  1–6 ms after the source reported it.
+- **From outside the deck** ✅ (`omarchy-audio-output-volume mute-toggle`, which is what the
+  keyboard's mute key runs, and `omarchy-toggle-nightlight`), command start → new state on
+  the key:
+
+  | Key | Took | Of which waiting for the loop's tick |
+  |-----|------|--------------------------------------|
+  | Mute, on | **112 ms** | 82 ms |
+  | Mute, off | **67 ms** | 37 ms |
+  | Night light, on | **660 ms** | 84 ms (the rest: the 1 s poll) |
+  | Night light, off | **917 ms** | 71 ms |
+
+- `omadeckd snapshot` of Home with mute and night light on: a crossed-out speaker on the
+  theme's red, the moon on its yellow, both glyphs drawn dark so they read. Both off: the
+  speaker and the configured moon in the accent colour. ✅
+- The watchers start with the page ("key 10: live, command `live/mute-watch.sh`" in the
+  journal), and run as one `pactl subscribe` and one 1 s `hyprctl` poll. ✅
+- Unplug the deck, toggle mute with the keyboard, plug it back in: the key shows the new state.
+  (not yet run)
+- Open the config in upstream omadeck 0.3.0, change another key, save: `[key.states]` is still
+  there. (not yet run; `states_survive_a_save_unchanged` covers this build's configurator)

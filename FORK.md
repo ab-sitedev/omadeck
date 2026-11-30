@@ -53,6 +53,21 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo
   - `examples/frame-budget.rs` measures key-write cost on the attached deck;
     `examples/key-art.rs` renders every display style to a PNG.
 
+- **State keys** (`live-keys` branch; design in `docs/design/state-keys.md`): a live key whose
+  source names a state (`{"state": "on"}`) draws that state's `[key.states.NAME]` face
+  (`glyph`, `icon`, `label`, `background`, `label_color`) over its configured one; an
+  unknown or missing state draws the key as configured.
+  - State colours can name the theme's: `accent`, `foreground`, `background`, `muted`,
+    `warning`, `error`. A coloured state without a `label_color` gets a readable one.
+  - When a state key's action finishes (the process `uwsm-app` runs, or `hyprctl`), its
+    source is asked to report at once, and the answer is painted without waiting for
+    `max_fps`: mute shows its new state ~55 ms after the press, night light ~135 ms.
+  - Long-running command sources get a pipe on stdin: a newline asks them to report now.
+    Interval commands are run at once instead.
+  - `examples/live/mute-watch.sh` (sound output, or `input` for the microphone; event-driven
+    via `pactl subscribe`) and `examples/live/nightlight-watch.sh` (polls hyprsunset every
+    1 s; it has no events).
+
 ## Where the fork touches upstream files
 
 Keep this list current; it's what to look at when a rebase conflicts.
@@ -62,10 +77,12 @@ Keep this list current; it's what to look at when a rebase conflicts.
 | `crates/omadeck-core/src/lib.rs` | `pub mod live;`, `pub mod art;` |
 | `crates/omadeck-core/src/render.rs` | `pressed`, `icon`, `glyph`, `draw_line`, `draw_block` and `solid` are `pub(crate)` (visibility only); a `#[cfg(test)] Renderer::bare()` |
 | `crates/omadeck-core/src/ipc.rs` | `Command::Snapshot { path, page }` (older daemons skip it) |
-| `crates/omadeckd/src/main.rs` | `mod anim; mod live; mod sched; mod shot;`; the `Snapshot` command; `snapshot` asks the daemon first and lays keys out with `shot::compose`; `set_deck` on connect; debug logs of press-to-paint latency and live-repaint time; a `Live` passed to the paint functions; `reconcile` on reload and page change; `set_active` on connect/disconnect; `pump` + `paint_due` each turn; the button read waits `live.wait(…)` instead of a fixed 100 ms; a `pressed` set; live faces in `snapshot` |
+| `crates/omadeckd/src/main.rs` | `mod anim; mod live; mod sched; mod shot;`; the `Snapshot` command; `snapshot` asks the daemon first and lays keys out with `shot::compose`; `set_deck` on connect; debug logs of press-to-paint latency and live-repaint time; a `Live` passed to the paint functions; `fire` takes a `then` from `live.after(i, …)` for press, missed-release and release actions; `reconcile` on reload and page change; `set_active` on connect/disconnect; `pump` + `paint_due` each turn; the button read waits `live.wait(…)` instead of a fixed 100 ms; a `pressed` set; live faces in `snapshot` |
+| `crates/omadeck-core/src/action.rs` | `mod then; pub use then::{Done, run_then};`; `spawn` takes `then::take()` after starting the child and calls it when the child exits |
+| `crates/omadeckd/src/worker.rs` | a job carries an optional `action::Done` (`Worker::run_then`), run with `action::run_then` |
 | `crates/omadeckd/Cargo.toml`, `Cargo.lock` | `libc` (already in the lock; used to signal a command's process group); dev-dependency `elgato-streamdeck` (already in the lock; `examples/frame-budget.rs`) |
 
 Fork-only files: `FORK.md`, `CLAUDE.md`, `docs/design/live-keys.md`,
-`docs/design/key-art.md`, `crates/omadeck-core/src/live.rs`, `crates/omadeck-core/src/live/`,
+`docs/design/key-art.md`, `docs/design/state-keys.md`, `crates/omadeck-core/src/action/`, `crates/omadeck-core/src/live.rs`, `crates/omadeck-core/src/live/`,
 `crates/omadeck-core/src/art.rs`, `crates/omadeck-core/src/art/`, `crates/omadeckd/src/sched.rs`, `crates/omadeckd/src/anim.rs`,
 `crates/omadeckd/src/shot.rs`, `crates/omadeckd/src/live/`, `crates/omadeckd/examples/`, `examples/live/`.
