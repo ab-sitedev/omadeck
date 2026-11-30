@@ -1,0 +1,222 @@
+# Key art: display styles, thresholds, animated GIFs
+
+**Status:** fork feature (ab-sitedev/omadeck), not in upstream · builds on
+[live keys](live-keys.md) · **Done:** frame budget · **Next:** display styles, thresholds,
+GIF animation, render caching
+
+## Why
+
+Live keys show a number and a bar. A number says *now*; a short history says whether *now* is
+normal, and a gauge reads at a glance from across the desk. A colour change at a threshold
+(GPU hot, RAM nearly full) is the thing you actually want to notice. Animated GIF icons
+already load, but only their first frame is shown.
+
+All of this repaints keys more often, and the deck has one USB link that key presses share. So
+the first step was measuring what a key write costs, and every rate below comes from that.
+
+## Frame budget (measured)
+
+`cargo run --release -p omadeckd --example frame-budget` (with the service stopped), on the
+Stream Deck MK.2 (15 keys, 72 px, JPEG), 2026-11-29:
+
+| What | Time |
+|------|------|
+| Render a static key (glyph + label) | 0.030 ms |
+| Render a live key (glyph + value + caption + bar) | 0.023 ms |
+| … pressed (shrunk inside the accent ring) | 0.10 ms |
+| Encode to the deck's JPEG (`set_button_image`), 72 px live face (2.6–2.8 KB) | 0.11 ms |
+| HID write of one key (`flush`) | 0.39 ms p50, 0.42 ms p95 |
+| One key, end to end (encode + write) | 0.50 ms p50, 0.62 ms p95 |
+| One key, worst-case image (noise, 10 KB JPEG) | 1.6 ms p50 |
+| Burst of 4 / 8 / 15 keys after idling | 2.1 / 4.1 / 7.5 ms |
+| Flat out, back to back (round-robin over 15 keys) | 563 writes/s |
+
+The deck stalls: written flat out, about one write in 40 takes **37–44 ms** instead of 0.5,
+and the average per write rises to 1.8 ms. Paced writes never stall. At 15, 60, 120, 240, 360,
+420, 480 and 540 writes/s, spread evenly, the slowest write in 3 s was 2.1 ms. A whole-deck
+repaint every 50 ms (300 writes/s in bursts of 15) is still fine (max 8.7 ms); every 25 ms it
+stalls (max 44 ms). So the link has room, and the danger is saturating it in bursts.
+
+Render cost is noise next to the write (≈5 %), so caching (step 5) is about not wasting
+the CPU, not about the deck.
+
+### Limits that follow
+
+- **Background budget: 120 key writes/s** in total for live repaints and animation frames
+  together. That's ~6 % of the link's time (120 × 0.5 ms), a fifth of the stall-free rate, and
+  leaves room for GIF frames that encode 3× larger than a live face.
+- **At most 4 background writes per loop turn** (~2 ms, ~6 ms worst case). A press that arrives
+  while they're written waits at most that long. Presses and page changes are never held back
+  by the budget (they're the user's), but they spend from it, so animation yields after them.
+- **Per key: at most 15 fps** (the existing `max_fps` ceiling).
+- So **8 keys can animate at 15 fps at once**, or all 15 at 8 fps. Past the budget nothing is
+  dropped or starved: due keys are painted least-recently-painted first, so every key slows
+  down evenly.
+
+## What it looks like in the config
+
+```toml
+[[page.key]]
+index = 3
+label = "GPU"
+
+[page.key.source]
+type = "gpu"
+caption = "GPU"
+display = "spark"      # "number" | "bar" (default) | "spark" | "gauge"
+warn = 0.75            # 0–1: from here on, the bar/spark/gauge uses the warning colour
+crit = 0.9             # 0–1: … the error colour
+tint_value = true      # also colour the value (default false)
+
+[[page.key]]
+index = 7
+icon = "icons/cat.gif" # animated GIFs play on the deck
+max_fps = 10           # key-level cap on animation frames (default 15)
+```
+
+### `display`
+
+| `display` | Looks like |
+|-----------|------------|
+| `number` | The value, picture and caption as today, no bar even when the source sends `progress`. |
+| `bar` (default) | Today's look: `number` plus a bar along the bottom edge when there's `progress`. |
+| `spark` | A history graph of `progress` filling the key, oldest on the left, the current value on top and the caption under it. No picture. |
+| `gauge` | A 270° arc gauge open at the bottom, filled to `progress`, the value in the middle, the caption in the gap. No picture. |
+
+Command sources get every style through `progress`; no protocol change. A source that never
+sends `progress` draws `spark` and `gauge` as an empty graph/track with the value on it.
+
+### `warn` and `crit`
+
+Numbers 0–1, compared with `progress`. At or above `warn` the bar, gauge fill, or a spark
+column uses the **warning** colour; at or above `crit` the **error** colour. Either may be
+left out. `crit` below `warn` is an error. With `tint_value = true` the value text takes the
+same colour. Threshold colours win over a command line's `progress_color`, since the thresholds
+are in the user's config.
+
+Colours come from the Omarchy theme's `colors.toml`: warning = `yellow`, error = `red`. Every
+theme shipped with Omarchy has both (checked: 23 in `/usr/share/omarchy/themes`, 3 user themes).
+If a theme lacks them, or the style doesn't follow the theme, the fallbacks are Tokyo Night's
+`#e0af68` and `#f7768e` (the same family as the default theme). A warning colour too close to
+the accent to tell apart (RGB distance < 48) is swapped for the theme's `orange`, then the
+fallback.
+
+### Animated GIFs
+
+A key whose picture is a GIF with more than one frame plays it on the deck, on the page that's
+showing. The same goes for a live key's icon, including one a command line sets.
+
+- **Frame delays are honoured**, timed from when the page was shown; a delay of 10 ms or less
+  means 100 ms, as browsers treat it. The GIF's loop count is honoured too: a GIF that loops
+  N times stops on its last frame.
+- **Capped by the key's `max_fps`** (a top-level key setting, 0.2–15, default 15) and the
+  budget above. Frames shorter than the cap are skipped by time, so a GIF plays at its own
+  speed, just less smoothly.
+- **Decoded and resized once**, on a background thread; until it's ready the key shows the
+  first frame (what upstream draws). Frames are cached per file and size, kept across reloads
+  while the file is unchanged. Limits: 300 frames and a 2048×2048 canvas; a bigger GIF shows
+  its first frame and that's logged once.
+
+## History while a page isn't showing
+
+Sources stop when their page isn't showing (live-keys rule 4), so the history has holes.
+Joining the samples on either side of a hole would draw a line through time nobody measured,
+and a 10-minute absence would look like one second. So:
+
+- **The graph's x axis is time.** One column per sampling interval (the source's `interval_ms`,
+  or its default), so a 72-column graph on a 1 s CPU key covers 72 s.
+- **Time without samples is drawn as empty columns,** never interpolated: the page not showing,
+  the deck unplugged, a stalled `nvidia-smi`. When the page comes back the gap is inserted at
+  once, before the first new sample, so a stale graph is never shown as current.
+- **After a key-width of missing time the graph is empty,** because everything in it would
+  have scrolled off.
+- A long-running command has no interval, so its graph is one column per line that carries
+  `progress`. There a pause shows as a single empty column, a visible break.
+- The scale is fixed at 0–1 (`progress` is a fraction). No auto-scaling, so a flat 3 % never
+  looks like a mountain range.
+
+History is kept with each key's last face (per page and key, live-keys rule 6) and forgotten
+when the key's source changes. Its size is the deck's key width in pixels (72 on the MK.2),
+one sample per pixel column.
+
+## Rules
+
+1. **Animation never makes a press feel slow.** At most 4 background writes per loop turn,
+   120 per second in all, at most 15 fps per key. Presses and page changes aren't held back.
+2. **Past the budget, keys slow down evenly**: the least recently painted due key goes first.
+3. **`display` and thresholds change only the drawing.** `bar` without `progress` looks exactly
+   like today's key; `number` never draws a bar.
+4. **Changing how a key looks doesn't restart its source.** A source keeps running (and keeps
+   its history and last face) when only `caption`, `display`, `warn`, `crit`, `tint_value` or
+   `max_fps` changed. *(Departure from live-keys rule 4, where any change to `[key.source]`
+   restarted it.)*
+5. **The history graph is honest**: time on the x axis, gaps left empty, fixed 0–1 scale
+   (above).
+6. **A spark key is repainted when a sample arrives,** even if the value is the same, because
+   the graph moved. Other displays repaint only when the face changed (live-keys rule 2).
+7. **Threshold colours** apply at or above `warn`/`crit`, from the theme, with fallbacks.
+8. **Animated GIFs play only on the page that's showing,** honouring frame delays and loop
+   count, capped by the key's `max_fps` and the budget.
+9. **Frames are decoded once, off the deck's thread,** and cached while the file is unchanged.
+10. **A repaint redraws only what moved.** The parts of a key that don't change (background,
+    picture, caption, gauge track) are cached as a base layer.
+11. **`omadeckd snapshot` matches the deck,** history and all: it asks the running daemon to
+    draw the page it's showing. If no daemon answers (or it shows another page) the snapshot
+    samples once, as before, and a spark has a single column. *(Departure: live-keys rule 10
+    only sampled; a one-sample sparkline isn't what the deck shows.)*
+12. **Configs stay compatible both ways.** Everything new lives in `[key.source]` or the key's
+    flattened `extra` (`max_fps`), so upstream and older fork builds keep it on save and draw
+    the key as before.
+
+## How
+
+```
+ sampler threads ──faces──▶ Live::pump ──▶ Scheduler (faces)  ┐
+                                 └──▶ History (per page, key) │
+ GIF decode thread ──frames──▶ KeyArt (core) ────────────────┤
+                                                              ▼
+            Live::due(now) = changed faces ∪ due animation frames, through the Budget,
+            least recently painted first ──▶ write_key ──▶ KeyArt::render ──▶ deck
+```
+
+### omadeck-core (`src/art.rs` and `src/art/`, new)
+
+- `LiveSource` gains `display`, `warn`, `crit`, `tint_value` (parsed in `live.rs` with the
+  rest); `LiveSource::same_feed` compares only what the source *runs* (its `kind`).
+- `art/history.rs`: `History`, a ring buffer of `Option<f32>` (None = gap) with the time of its
+  right edge. `push(at, value)`, `catch_up(now)` (insert the gap when a page comes back).
+- `art/alert.rs`: `Alerts` (warning/error colours) parsed from `colors.toml` text, with the
+  fallbacks and the too-close-to-accent swap; `level(progress, warn, crit)`.
+- `art/draw.rs`: the bar (today's `draw_progress`), the spark graph, the gauge arc.
+- `art/gif.rs`: `decode(path, box_px) -> Frames` (composited frames, resized like
+  `load_icon`, delays, loop count, limits) and `Frames::at(clock) -> (frame, time left)`.
+- `KeyArt`: renders a key through upstream's `Renderer` (font, glyph, icon, theme), adding the
+  live face, display style, threshold colours and GIF frame. A key with nothing of this draws
+  exactly as `Renderer::render` does. `render(…, clock) -> (image, Next)`, where `Next` says
+  when the picture changes by itself (`Still`, `Frame(after)`, `Decoding`). It owns the GIF
+  frame cache (decoded on a thread, `poll` collects them) and the base-layer cache.
+- `render.rs` hooks: `draw_block` becomes `pub(crate)` like the other helpers, and a
+  `#[cfg(test)]` constructor that doesn't read the machine's fonts or theme.
+
+### omadeckd
+
+- `anim.rs` (new, pure): `Anim`, per key when its picture next changes (capped by its
+  `max_fps`), reset when the page changes. `Budget`, a token bucket (120/s, 4 per turn).
+- `live/mod.rs`: `Live` keeps a `History` beside each remembered face, owns the `KeyArt`,
+  `Anim` and `Budget`, and its `due`/`wait` cover both faces and frames. `render` is what
+  `write_key` calls. `set_key_size` sizes the history to the deck.
+- `shot.rs` (new): draws a page to a PNG from the daemon's own state, for `snapshot`.
+- `ipc.rs` hook: one `Command::Snapshot { path, page }`. An older daemon ignores it (unknown
+  commands are skipped), and the client falls back after 2 s.
+- `main.rs` hooks: `set_key_size` on connect, the art refresh on reload, the `Snapshot` command,
+  and `snapshot` asking the daemon first.
+
+## Tests
+
+| Test | Rule |
+|------|------|
+| *(filled in as each step lands)* | |
+
+## Manual checks
+
+- Frame budget numbers above. ✅ (2026-11-29)

@@ -1159,6 +1159,7 @@ name = "omadeckd"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "elgato-streamdeck",
  "env_logger",
  "image",
  "libc",

@@ -17,3 +17,7 @@ notify = "8"
 signal-hook = "0.4"
 serde_json.workspace = true
 libc = "0.2"
+
+[dev-dependencies]
+# For examples/frame-budget.rs: time the image encode on its own (already in the lock via core).
+elgato-streamdeck = "0.13"
