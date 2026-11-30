@@ -312,5 +312,11 @@ log ("key N: shows … after the press") and, for changes made outside the deck,
   journal), and run as one `pactl subscribe` and one 1 s `hyprctl` poll. ✅
 - Unplug the deck, toggle mute with the keyboard, plug it back in: the key shows the new state.
   (not yet run)
-- Open the config in upstream omadeck 0.3.0, change another key, save: `[key.states]` is still
-  there. (not yet run; `states_survive_a_save_unchanged` covers this build's configurator)
+- Upstream omadeck 0.3.0 keeps everything on save (run headless, 2026-11-30): in a scratch
+  worktree at `v0.3.0`, a throwaway example loaded the real config with its `Config::parse`
+  and saved it with `save_to`. All 8 `[key.source]` tables, the 3 `[key.states.*]` tables,
+  and a key-level `max_fps` added for the check came back, and the saved file parses to the
+  same TOML as the original. The only diff is order: 0.3.0 keeps unknown settings in a sorted
+  table, so inside `[key.source]` and `[key.states.*]` they're saved alphabetically, and
+  `[key.states.off]` comes before `[key.states.on]`. ✅ (The configurator's GUI wasn't
+  opened; it saves through the same `save_to`.)

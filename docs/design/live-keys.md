@@ -261,4 +261,6 @@ Each was run on a Stream Deck MK.2 (2026-11-29) unless marked otherwise.
   for it). Plug it back in: the last faces appear at once, then update. (not yet run)
 - Hold a live key: the accent ring stays while the number updates. (not yet run)
 - Open the config in upstream omadeck 0.3.0, change another key, save: `[key.source]` is still
-  there. (not yet run)
+  there. ✅ headless (2026-11-30): upstream 0.3.0's `Config::parse` + `save_to` kept all 8
+  sources; they come back with their settings in alphabetical order. See
+  [state-keys.md](state-keys.md#manual-checks).
