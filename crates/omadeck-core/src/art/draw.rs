@@ -67,8 +67,10 @@ pub fn spark(
         };
         let line_top = lo - line / 2.0;
         let line_bottom = hi + line / 2.0;
+        // Rows above the line are untouched.
+        let first_row = (line_top.floor().max(0.0) as u32).min(h);
         for x in x0..x1.min(w) {
-            for py in 0..h {
+            for py in first_row..h {
                 let (a, b) = (py as f32, py as f32 + 1.0);
                 // Coverage of this pixel row by the line band and by the area under it.
                 let on_line = (b.min(line_bottom) - a.max(line_top)).clamp(0.0, 1.0);
@@ -91,59 +93,91 @@ pub fn gauge_geometry(size: u32) -> (f32, f32, f32, f32) {
 const START_DEG: f32 = 135.0;
 const SWEEP_DEG: f32 = 270.0;
 
-/// A 270° arc gauge open at the bottom: `track` all the way round, `fill` over the first
-/// `progress` of it (none for `None`). Edges are anti-aliased.
-pub fn gauge(img: &mut RgbaImage, progress: Option<f32>, track: Rgb, fill: Rgb) {
-    let (w, h) = img.dimensions();
-    let (cx, cy, r_out, thick) = gauge_geometry(w.min(h));
-    let r_in = r_out - thick;
-    let p = progress.map(|p| p.clamp(0.0, 1.0));
-    let sweep = SWEEP_DEG.to_radians();
-    for y in 0..h {
-        for x in 0..w {
-            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-            let d = (dx * dx + dy * dy).sqrt();
-            let radial = ((d - r_in).min(r_out - d) + 0.5).clamp(0.0, 1.0);
-            if radial <= 0.0 {
-                continue;
+/// The pixels of a gauge's ring in a key of one size, worked out once: where each sits along
+/// the arc and how much of it the ring covers. Filling a gauge is then plain arithmetic.
+#[derive(Debug, Clone)]
+pub struct GaugeRing {
+    size: u32,
+    /// x, y, coverage, position along the arc (0–1 on it, past 1 in the gap), distance from
+    /// the centre.
+    pixels: Vec<(u32, u32, f32, f32, f32)>,
+}
+
+impl GaugeRing {
+    pub fn new(size: u32) -> Self {
+        let (cx, cy, r_out, thick) = gauge_geometry(size);
+        let r_in = r_out - thick;
+        let sweep = SWEEP_DEG.to_radians();
+        let mut pixels = Vec::new();
+        for y in 0..size {
+            for x in 0..size {
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let d = (dx * dx + dy * dy).sqrt();
+                let radial = ((d - r_in).min(r_out - d) + 0.5).clamp(0.0, 1.0);
+                if radial <= 0.0 {
+                    continue;
+                }
+                // Position along the arc, 0 at the start, 1 at the end; past the end it's the gap.
+                let deg = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+                let along = (deg - START_DEG).rem_euclid(360.0) / SWEEP_DEG;
+                // Signed distance in pixels from the nearer end of the arc: positive inside.
+                let inside =
+                    if along <= 1.0 { along.min(1.0 - along) } else { -(along - 1.0).min(360.0 / SWEEP_DEG - along) };
+                let cover = radial * (0.5 + inside * sweep * d).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    pixels.push((x, y, cover, along, d));
+                }
             }
-            // Position along the arc, 0 at the start, 1 at the end; past the end it's the gap.
-            let deg = dy.atan2(dx).to_degrees().rem_euclid(360.0);
-            let along = (deg - START_DEG).rem_euclid(360.0) / SWEEP_DEG;
-            // Signed distance in pixels from the nearer end of the arc: positive inside.
-            let inside =
-                if along <= 1.0 { along.min(1.0 - along) } else { -(along - 1.0).min(360.0 / SWEEP_DEG - along) };
-            let ends = (0.5 + inside * sweep * d).clamp(0.0, 1.0);
-            let cover = radial * ends;
-            if cover <= 0.0 {
-                continue;
+        }
+        Self { size, pixels }
+    }
+
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// How much of a ring pixel is fill (0 track … 1 fill) at `progress`.
+    fn filled(progress: Option<f32>, along: f32, d: f32) -> f32 {
+        let sweep = SWEEP_DEG.to_radians();
+        match progress.map(|p| p.clamp(0.0, 1.0)) {
+            None => 0.0,
+            Some(p) if along <= 1.0 => ((p - along) * sweep * d + 0.5).clamp(0.0, 1.0),
+            // The soft edge just past either end: past the far end it's filled only when the
+            // gauge is full, before the start whenever there's anything to show.
+            Some(p) if along < (1.0 + 360.0 / SWEEP_DEG) / 2.0 => f32::from(u8::from(p >= 1.0)),
+            Some(p) => f32::from(u8::from(p > 0.0)),
+        }
+    }
+
+    /// The whole gauge, blended over what's there.
+    pub fn draw(&self, img: &mut RgbaImage, progress: Option<f32>, track: Rgb, fill: Rgb) {
+        for &(x, y, cover, along, d) in &self.pixels {
+            blend(img, x, y, track.mix(fill, Self::filled(progress, along, d)), cover);
+        }
+    }
+
+    /// Only the filled part, over a key that has the empty gauge on `bg` already (from
+    /// [`GaugeRing::draw`] with no progress): the result is exactly the gauge with `progress`.
+    pub fn fill(&self, img: &mut RgbaImage, progress: f32, bg: Rgb, track: Rgb, fill: Rgb) {
+        for &(x, y, cover, along, d) in &self.pixels {
+            let f = Self::filled(Some(progress), along, d);
+            if f > 0.0 {
+                img.put_pixel(x, y, Rgba([bg.0, bg.1, bg.2, 255]));
+                blend(img, x, y, track.mix(fill, f), cover);
             }
-            let filled = match p {
-                None => 0.0,
-                Some(p) if along <= 1.0 => ((p - along) * sweep * d + 0.5).clamp(0.0, 1.0),
-                // The soft edge just past either end: past the far end it's filled only when
-                // the gauge is full, before the start whenever there's anything to show.
-                Some(p) if along < (1.0 + 360.0 / SWEEP_DEG) / 2.0 => f32::from(u8::from(p >= 1.0)),
-                Some(p) => f32::from(u8::from(p > 0.0)),
-            };
-            let c = track.mix(fill, filled);
-            blend(img, x, y, c, cover);
         }
     }
 }
 
-/// Only the filled part of a gauge, over a key that already has the empty gauge (drawn with
-/// [`gauge`] and no progress) on `bg`. The result is exactly `gauge` with `progress`.
+/// A 270° arc gauge open at the bottom: `track` all the way round, `fill` over the first
+/// `progress` of it (none for `None`). Edges are anti-aliased.
+pub fn gauge(img: &mut RgbaImage, progress: Option<f32>, track: Rgb, fill: Rgb) {
+    GaugeRing::new(img.width().min(img.height())).draw(img, progress, track, fill);
+}
+
+/// [`GaugeRing::fill`] without a ring at hand.
 pub fn gauge_fill(img: &mut RgbaImage, progress: f32, bg: Rgb, track: Rgb, fill: Rgb) {
-    let mut ring = RgbaImage::from_pixel(img.width(), img.height(), Rgba([bg.0, bg.1, bg.2, 255]));
-    gauge(&mut ring, Some(progress), track, fill);
-    let mut empty = RgbaImage::from_pixel(img.width(), img.height(), Rgba([bg.0, bg.1, bg.2, 255]));
-    gauge(&mut empty, None, track, fill);
-    for ((dst, full), none) in img.pixels_mut().zip(ring.pixels()).zip(empty.pixels()) {
-        if full != none {
-            *dst = *full;
-        }
-    }
+    GaugeRing::new(img.width().min(img.height())).fill(img, progress, bg, track, fill);
 }
 
 #[cfg(test)]

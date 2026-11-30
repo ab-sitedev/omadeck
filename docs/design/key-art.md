@@ -1,8 +1,8 @@
 # Key art: display styles, thresholds, animated GIFs
 
 **Status:** fork feature (ab-sitedev/omadeck), not in upstream · builds on
-[live keys](live-keys.md) · **Done:** frame budget, display styles, thresholds, GIF animation ·
-**Next:** render caching
+[live keys](live-keys.md) · **Done:** frame budget, display styles, thresholds, GIF animation,
+render caching
 
 ## Why
 
@@ -39,6 +39,23 @@ stalls (max 44 ms). So the link has room, and the danger is saturating it in bur
 
 Render cost is noise next to the write (≈5 %), so caching (step 5) is about not wasting
 the CPU, not about the deck.
+
+### Render cost before and after caching
+
+`frame-budget --render-only` (safe while the daemon runs), 72 px keys, mean of 300 renders.
+"Before" is the commit before caching (`7f33df1`); "after" caches each key's still parts and
+the gauge's ring geometry.
+
+| Live key | Before | After |
+|----------|--------|-------|
+| `number`, no caption (glyph + value) | 0.022 ms | 0.009 ms |
+| `bar` (glyph + value + caption + bar) | 0.023 ms | 0.010 ms |
+| `spark` (caption + 72-column graph + value) | 0.045 ms | 0.037 ms |
+| `gauge` (track + fill + value + caption) | 0.189 ms | 0.016 ms |
+
+The spark barely moves because the graph *is* the moving part (it now skips the rows above
+its line). The gauge did three passes of `atan2` over every pixel; its ring is now worked out
+once per key size. Against the 0.5 ms key write, every style is now at most 7 % of the cost.
 
 ### Limits that follow
 
@@ -235,6 +252,7 @@ one sample per pixel column.
 | `anim`: `the_budget_allows_a_burst_then_its_rate`, `over_a_second_background_writes_stay_within_the_rate`, `presses_and_page_changes_use_up_the_budget_without_waiting_for_it` | 1 |
 | `live`: `live_faces_and_animation_frames_share_the_write_budget`, `due_keys_go_least_recently_painted_first`, `a_press_or_page_change_is_never_held_back_but_animation_yields_to_it`, `a_new_page_restarts_animation_and_stops_the_old_pages` | 1, 2, 8 |
 | `live`: `a_live_key_past_the_decks_last_key_is_not_started` | bug fix (the loop spun for a live key past the deck's last key) |
+| core `art`: `a_cached_key_looks_exactly_like_one_drawn_from_scratch`, `the_still_parts_are_drawn_once_per_look`, `a_reload_drops_the_cached_still_parts` | 10 |
 | `shot`: `the_running_daemon_draws_the_page_it_shows`, `a_daemon_showing_another_page_or_without_a_deck_is_not_asked`, `without_a_daemon_or_an_answer_the_snapshot_is_drawn_here`, `a_snapshot_lays_the_keys_out_like_the_deck` | 11 |
 
 ## Manual checks

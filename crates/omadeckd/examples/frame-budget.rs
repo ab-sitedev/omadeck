@@ -11,13 +11,14 @@
 //! systemctl --user start omadeckd
 //! ```
 //!
-//! Without a deck only the render timings are printed.
+//! Without a deck, or with `--render-only` (fine while the daemon runs), only the render
+//! timings are printed.
 
 use std::time::{Duration, Instant};
 
 use elgato_streamdeck::images::convert_image;
 use image::DynamicImage;
-use omadeck_core::art::{KeyArt, LiveView};
+use omadeck_core::art::{History, KeyArt, LiveView};
 use omadeck_core::config::Style;
 use omadeck_core::device::{self, StreamDeck};
 use omadeck_core::live::{LiveFace, LiveSource};
@@ -30,12 +31,16 @@ fn main() -> anyhow::Result<()> {
     let mut art = KeyArt::new();
     let cfg = Config::parse(
         "[[key]]\nindex = 0\nlabel = \"CPU\"\n[key.source]\ntype = \"cpu\"\ncaption = \"CPU\"\n\
-         [[key]]\nindex = 1\nlabel = \"Terminal\"\nglyph = \"f489\"\n",
+         [[key]]\nindex = 1\nlabel = \"Terminal\"\nglyph = \"f489\"\n\
+         [[key]]\nindex = 2\nlabel = \"CPU\"\n[key.source]\ntype = \"cpu\"\ndisplay = \"number\"\n\
+         [[key]]\nindex = 3\nlabel = \"CPU\"\n[key.source]\ntype = \"cpu\"\ncaption = \"CPU\"\ndisplay = \"spark\"\nwarn = 0.75\ncrit = 0.9\n\
+         [[key]]\nindex = 4\nlabel = \"GPU\"\n[key.source]\ntype = \"gpu\"\nshow = \"temp\"\ncaption = \"GPU temp\"\ndisplay = \"gauge\"\nwarn = 0.75\ncrit = 0.9\n",
     )?;
     let live_key = cfg.keys.get(0).unwrap().clone();
     let static_key = cfg.keys.get(1).unwrap().clone();
     let source = LiveSource::of(&live_key).unwrap()?;
 
+    let render_only = std::env::args().any(|a| a == "--render-only");
     let hid = device::new_hidapi()?;
     let found = device::list_devices(&hid).into_iter().find(|(k, _)| k.is_visual());
     let size = found.as_ref().map_or(72, |(k, s)| omadeck_core::DeckInfo::new(*k, s).key_size);
@@ -46,15 +51,39 @@ fn main() -> anyhow::Result<()> {
         progress: Some((n % 100) as f32 / 100.0),
         ..Default::default()
     };
+    // A full history for the spark key.
+    let t0 = std::time::Instant::now();
+    let mut history = History::new(size as usize, Some(Duration::from_secs(1)));
+    for n in 0..size as u64 {
+        history.push(t0 + Duration::from_secs(n), (n as f32 / 9.0).sin() * 0.45 + 0.5);
+    }
     report("render: static key (glyph + label)", 300, |_| {
         r.render(Some(&static_key), &style, size, false);
     });
-    report("render: live key (glyph + value + caption + bar)", 300, |n| {
-        art.render(&mut r, Some(&live_key), Some(LiveView::new(&face(n), &source)), &style, size, false);
-    });
+    for (i, what) in [
+        (2u8, "number, no caption (glyph + value)"),
+        (0, "bar (glyph + value + caption + bar)"),
+        (3, "spark (caption + 72-column graph + value)"),
+        (4, "gauge (track + fill + value + caption)"),
+    ] {
+        let k = cfg.keys.get(i).unwrap().clone();
+        let src = LiveSource::of(&k).unwrap()?;
+        for caching in [false, true] {
+            art.set_caching(caching);
+            let how = if caching { "cached" } else { "uncached" };
+            report(&format!("render: live {what}, {how}"), 300, |n| {
+                let f = face(n);
+                let view = LiveView { face: &f, source: &src, history: Some(&history) };
+                art.render(&mut r, Some(&k), Some(view), &style, size, false);
+            });
+        }
+    }
     report("render: live key, pressed", 300, |n| {
         art.render(&mut r, Some(&live_key), Some(LiveView::new(&face(n), &source)), &style, size, true);
     });
+    if render_only {
+        return Ok(());
+    }
 
     let Some((kind, serial)) = found else {
         println!("no deck attached: skipping the encode and HID measurements");

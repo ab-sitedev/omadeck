@@ -43,6 +43,8 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo
   - Animated GIF icons play on the deck (frame delays, loop count, key-level `max_fps`, default
     15), decoded once in the background. Live repaints and frames share a write budget of 120
     key writes/s, 4 per loop turn, so presses never wait on animation.
+  - The still parts of live and animated keys (background, picture, caption, gauge track) are
+    cached, so a repaint only draws what moved (a gauge: 0.19 → 0.016 ms).
   - Fix: a live key whose index is past the deck's last key no longer keeps the loop spinning.
   - Changing only how a live key looks (caption, display, max_fps) no longer restarts its
     source or loses its history.

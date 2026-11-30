@@ -81,13 +81,45 @@ pub struct KeyArt {
     decode_here: bool,
     decoded_tx: mpsc::Sender<Decoded>,
     decoded_rx: mpsc::Receiver<Decoded>,
+    /// The parts of keys that don't move, by everything that goes into them.
+    bases: HashMap<BaseId, (RgbaImage, bool)>,
+    /// Gauge geometry, by key size.
+    rings: HashMap<u32, Arc<draw::GaugeRing>>,
+    caching: bool,
 }
 
 impl Default for KeyArt {
     fn default() -> Self {
         let (decoded_tx, decoded_rx) = mpsc::channel();
-        Self { alerts: Alerts::default(), gifs: HashMap::new(), decode_here: false, decoded_tx, decoded_rx }
+        Self {
+            alerts: Alerts::default(),
+            gifs: HashMap::new(),
+            decode_here: false,
+            decoded_tx,
+            decoded_rx,
+            bases: HashMap::new(),
+            rings: HashMap::new(),
+            caching: true,
+        }
     }
+}
+
+/// Base layers kept at most; past this the cache starts again (a config with very many looks).
+const MAX_BASES: usize = 256;
+
+/// Everything a key's base layer is drawn from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BaseId {
+    layout: Layout,
+    size: u32,
+    colors: [[u8; 3]; 4],
+    /// The icon path or glyph; `None` when a GIF frame goes on top instead.
+    picture: Option<String>,
+    /// The GIF frame's size, when there is one.
+    frame: Option<(u32, u32)>,
+    label: bool,
+    blank: bool,
+    caption: Option<String>,
 }
 
 /// How a key is laid out.
@@ -137,8 +169,17 @@ impl KeyArt {
         self.alerts = alerts;
     }
 
-    /// Forget GIFs whose files changed or went away (call after the config changes).
+    /// Keep the still parts of keys between repaints (on unless turned off, to measure).
+    pub fn set_caching(&mut self, on: bool) {
+        self.caching = on;
+        self.bases.clear();
+        self.rings.clear();
+    }
+
+    /// Forget GIFs whose files changed or went away, and every cached base layer (the theme,
+    /// font or an icon may have changed). Call after the config changes.
     pub fn refresh(&mut self) {
+        self.bases.clear();
         self.gifs.retain(|(path, _), (stamp, _)| stamp.is_some() && FileStamp::of(path) == *stamp);
     }
 
@@ -217,15 +258,16 @@ impl KeyArt {
                 return (r.render(Some(key), style, size, pressed), next);
             }
             let paint = self.paint(r, &drawn, None, style);
-            let (mut img, has_picture) = base(r, &drawn, layout, None, &paint, size, frame);
+            let (mut img, has_picture) = self.base(r, &drawn, layout, None, &paint, size, frame);
             plain_label(r, &mut img, &drawn, has_picture, paint.value);
             return (if pressed { r.pressed(img, paint.bg, size) } else { img }, next);
         };
 
         let look = &v.source.look;
         let paint = self.paint(r, &drawn, Some(v), style);
+        let (mut img, has_picture) = self.base(r, &drawn, layout, caption, &paint, size, frame);
+        let ring = (layout == Layout::Gauge).then(|| self.ring(size));
         let level_color = |p: f32| self.level_color(p, v.source, paint.normal, style);
-        let (mut img, has_picture) = base(r, &drawn, layout, caption, &paint, size, frame);
         let s = size as f32;
         match layout {
             Layout::Plain => plain_label(r, &mut img, &drawn, has_picture, paint.value),
@@ -250,8 +292,8 @@ impl KeyArt {
                 r.draw_line(&mut img, spark_value(v), s * 0.28, s * 0.52, paint.value, true);
             }
             Layout::Gauge => {
-                if let Some(p) = v.face.progress {
-                    draw::gauge_fill(&mut img, p, paint.bg, paint.track, level_color(p));
+                if let (Some(p), Some(ring)) = (v.face.progress, &ring) {
+                    ring.fill(&mut img, p, paint.bg, paint.track, level_color(p));
                 }
                 let (_, cy, _, _) = draw::gauge_geometry(size);
                 r.draw_line(&mut img, spark_value(v), s * 0.22, cy, paint.value, false);
@@ -264,6 +306,65 @@ impl KeyArt {
             draw::bar(&mut img, p, paint.track, level_color(p));
         }
         (if pressed { r.pressed(img, paint.bg, size) } else { img }, next)
+    }
+
+    /// The still parts of a key, with `frame` (a GIF's current one) on top, and whether it has
+    /// a picture. Drawn once per look and kept.
+    #[allow(clippy::too_many_arguments)]
+    fn base(
+        &mut self,
+        r: &mut Renderer,
+        key: &KeyConfig,
+        layout: Layout,
+        caption: Option<&str>,
+        paint: &Paint,
+        size: u32,
+        frame: Option<&RgbaImage>,
+    ) -> (RgbaImage, bool) {
+        let frame_dims = frame.map(|f| f.dimensions());
+        let id = BaseId {
+            layout,
+            size,
+            colors: [paint.bg, paint.fg, paint.track, paint.picture].map(|c| [c.0, c.1, c.2]),
+            picture: match (frame, picture_of(key)) {
+                (Some(_), _) | (_, None) => None,
+                (None, Some(Picture::Icon(p) | Picture::Glyph(p))) => Some(p.to_string()),
+            },
+            frame: frame_dims,
+            label: key.show_label && !key.label.trim().is_empty(),
+            blank: key.is_blank(),
+            caption: caption.map(str::to_string),
+        };
+        let (mut img, has_picture) = match self.bases.get(&id).filter(|_| self.caching) {
+            Some(hit) => hit.clone(),
+            None => {
+                if layout == Layout::Gauge {
+                    // The track comes from the ring this size keeps.
+                    self.ring(size);
+                }
+                let ring = self.rings.get(&size).cloned();
+                let drawn = base(r, key, layout, caption, paint, size, frame_dims, ring.as_deref());
+                if self.caching {
+                    if self.bases.len() >= MAX_BASES {
+                        self.bases.clear();
+                    }
+                    self.bases.insert(id, drawn.clone());
+                }
+                drawn
+            }
+        };
+        if let Some(f) = frame {
+            let (x, y) = picture_pos(layout, key, size, f.dimensions());
+            imageops::overlay(&mut img, f, x, y);
+        }
+        (img, has_picture)
+    }
+
+    fn ring(&mut self, size: u32) -> Arc<draw::GaugeRing> {
+        if !self.caching {
+            return Arc::new(draw::GaugeRing::new(size));
+        }
+        self.rings.entry(size).or_insert_with(|| Arc::new(draw::GaugeRing::new(size))).clone()
     }
 
     /// The GIF at `path` fitted to `box_px`, decoding it (once) if it hasn't been.
@@ -389,9 +490,27 @@ fn plain_label(r: &mut Renderer, img: &mut RgbaImage, key: &KeyConfig, has_pictu
     }
 }
 
-/// The parts of a key that don't move: background, picture (or `frame`, a GIF's current one),
-/// caption, a gauge's track. Also whether a picture was drawn, which decides where the value
-/// goes.
+/// Where a picture of `dims` goes in `layout`: upstream's placement.
+fn picture_pos(layout: Layout, key: &KeyConfig, size: u32, (w, h): (u32, u32)) -> (i64, i64) {
+    let s = size as f32;
+    let x = size.saturating_sub(w) / 2;
+    let y = match layout {
+        Layout::Plain if key.show_label && !key.label.trim().is_empty() => {
+            ((s * 0.70 - h as f32) / 2.0 + s * 0.04).max(0.0) as u32
+        }
+        Layout::Plain => size.saturating_sub(h) / 2,
+        _ => {
+            let box_px = picture_box(layout, key, size).unwrap_or(0);
+            (s * 0.05 + (box_px as f32 - h as f32) / 2.0).max(0.0) as u32
+        }
+    };
+    (x as i64, y as i64)
+}
+
+/// The parts of a key that don't move: background, picture, caption, a gauge's track. With
+/// `frame` (the size of a GIF frame that goes on top later) the picture is left out but laid
+/// out for. Also whether there's a picture, which decides where the value goes.
+#[allow(clippy::too_many_arguments)]
 fn base(
     r: &mut Renderer,
     key: &KeyConfig,
@@ -399,47 +518,31 @@ fn base(
     caption: Option<&str>,
     paint: &Paint,
     size: u32,
-    frame: Option<&RgbaImage>,
+    frame: Option<(u32, u32)>,
+    ring: Option<&draw::GaugeRing>,
 ) -> (RgbaImage, bool) {
     let s = size as f32;
     // A live key with nothing on it (an empty face) is dimmed like upstream's blank key.
     let fill = if layout == Layout::Plain && key.is_blank() { paint.bg.mix(Rgb(0, 0, 0), 0.55) } else { paint.bg };
     let mut img = solid(size, fill);
     let dim = paint.fg.mix(paint.bg, 0.35);
-    let picture = |r: &mut Renderer, box_px| match frame {
-        Some(f) => Some(Cow::Borrowed(f)),
-        None => r.picture(key, paint.picture, box_px).map(Cow::Owned),
-    };
-    let mut has_picture = false;
-    match layout {
-        Layout::Plain => {
-            // Upstream's `render_face`, with the label left for later.
-            let want_label = key.show_label && !key.label.trim().is_empty();
-            let box_px = picture_box(layout, key, size).unwrap_or(0);
-            if let Some(pic) = picture(r, box_px) {
-                let x = (size - pic.width()) / 2;
-                let y = if want_label {
-                    ((s * 0.70 - pic.height() as f32) / 2.0 + s * 0.04).max(0.0) as u32
-                } else {
-                    (size - pic.height()) / 2
-                };
-                imageops::overlay(&mut img, &*pic, x as i64, y as i64);
-                has_picture = true;
+    let has_picture = match (frame, picture_box(layout, key, size)) {
+        (Some(_), Some(_)) => true,
+        (None, Some(box_px)) => match r.picture(key, paint.picture, box_px) {
+            Some(pic) => {
+                let (x, y) = picture_pos(layout, key, size, pic.dimensions());
+                imageops::overlay(&mut img, &pic, x, y);
+                true
             }
-        }
+            None => false,
+        },
+        (_, None) => false,
+    };
+    match layout {
+        Layout::Plain => {}
         Layout::Captioned => {
-            let box_px = picture_box(layout, key, size).unwrap_or(0);
-            let caption_cy = match picture(r, box_px) {
-                Some(pic) => {
-                    let x = (size - pic.width()) / 2;
-                    let y = (s * 0.05 + (box_px as f32 - pic.height() as f32) / 2.0).max(0.0) as u32;
-                    imageops::overlay(&mut img, &*pic, x as i64, y as i64);
-                    has_picture = true;
-                    s * 0.85
-                }
-                None => s * 0.78,
-            };
-            r.draw_line(&mut img, caption.unwrap_or(""), s * 0.13, caption_cy, dim, false);
+            let cy = if has_picture { s * 0.85 } else { s * 0.78 };
+            r.draw_line(&mut img, caption.unwrap_or(""), s * 0.13, cy, dim, false);
         }
         Layout::Spark => {
             if let Some(c) = caption {
@@ -447,7 +550,10 @@ fn base(
             }
         }
         Layout::Gauge => {
-            draw::gauge(&mut img, None, paint.track, paint.track);
+            match ring {
+                Some(ring) if ring.size() == size => ring.draw(&mut img, None, paint.track, paint.track),
+                _ => draw::gauge(&mut img, None, paint.track, paint.track),
+            }
             if let Some(c) = caption {
                 r.draw_line(&mut img, c, s * 0.13, s * 0.88, dim, false);
             }
@@ -811,5 +917,85 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_cached_key_looks_exactly_like_one_drawn_from_scratch() {
+        let icon = std::env::temp_dir().join(format!("omadeck-test-{}-art-cache.png", std::process::id()));
+        RgbaImage::from_pixel(12, 9, image::Rgba([10, 200, 30, 255])).save(&icon).unwrap();
+        let anim = gif::tests::gif("art-cache", 24, &[(R, 100), (G, 100)], Repeat::Infinite);
+        let t0 = Instant::now();
+        let mut h = History::new(72, Some(Duration::from_secs(1)));
+        for n in 0..50 {
+            h.push(t0 + Duration::from_secs(n), (n as f32 / 7.0).sin().abs());
+        }
+        let mut cached = themed_art();
+        let mut fresh = themed_art();
+        fresh.set_caching(false);
+        let mut r = Renderer::bare();
+        for (pic, source) in [
+            (&icon, "type = \"cpu\"\ndisplay = \"number\""),
+            (&icon, "type = \"cpu\"\ncaption = \"CPU\"\nwarn = 0.5"),
+            (&anim, "type = \"cpu\"\ncaption = \"CPU\""),
+            (&anim, "type = \"cpu\""),
+            (&icon, "type = \"cpu\"\ncaption = \"CPU\"\ndisplay = \"spark\"\ncrit = 0.8"),
+            (&icon, "type = \"cpu\"\ncaption = \"CPU\"\ndisplay = \"gauge\"\nwarn = 0.3\ncrit = 0.6"),
+        ] {
+            let src =
+                format!("[[key]]\nindex = 0\nlabel = \"x\"\nicon = \"{}\"\n[key.source]\n{source}\n", pic.display());
+            let k = Config::parse(&src).unwrap().keys.get(0).unwrap().clone();
+            let s = source_of(&k);
+            for (n, p) in [0.0, 0.25, 0.5, 0.75, 0.999, 1.0].into_iter().enumerate() {
+                let f = face(&format!("{p}"), Some(p));
+                let view = LiveView { face: &f, source: &s, history: Some(&h) };
+                let clock = Duration::from_millis(70 * n as u64);
+                for pressed in [false, true] {
+                    let a = cached.render_at(&mut r, Some(&k), Some(view), &themed(), 72, pressed, clock);
+                    let b = fresh.render_at(&mut r, Some(&k), Some(view), &themed(), 72, pressed, clock);
+                    assert!(a == b, "{source} at {p}");
+                }
+            }
+        }
+        let _ = (std::fs::remove_file(&icon), std::fs::remove_file(&anim));
+    }
+
+    #[test]
+    fn the_still_parts_are_drawn_once_per_look() {
+        let mut art = themed_art();
+        let mut r = Renderer::bare();
+        let k = key("type = \"gpu\"\ncaption = \"GPU\"\ndisplay = \"gauge\"");
+        let s = source_of(&k);
+        for n in 0..50 {
+            let f = face(&format!("{n}%"), Some(n as f32 / 50.0));
+            art.render(&mut r, Some(&k), Some(LiveView::new(&f, &s)), &themed(), 72, false);
+        }
+        assert_eq!(art.bases.len(), 1, "fifty values, one base");
+        let mut f = face("1%", Some(0.01));
+        f.caption = Some("Other".into());
+        art.render(&mut r, Some(&k), Some(LiveView::new(&f, &s)), &themed(), 72, false);
+        assert_eq!(art.bases.len(), 2, "a new caption is a new look");
+    }
+
+    #[test]
+    fn a_reload_drops_the_cached_still_parts() {
+        let icon = std::env::temp_dir().join(format!("omadeck-test-{}-art-reload.png", std::process::id()));
+        RgbaImage::from_pixel(8, 8, image::Rgba([200, 0, 0, 255])).save(&icon).unwrap();
+        let src = format!(
+            "[[key]]\nindex = 0\nicon = \"{}\"\n[key.source]\ntype = \"cpu\"\ncaption = \"C\"\n",
+            icon.display()
+        );
+        let k = Config::parse(&src).unwrap().keys.get(0).unwrap().clone();
+        let s = source_of(&k);
+        let f = face("1%", None);
+        let mut art = KeyArt::new();
+        let mut r = Renderer::bare();
+        art.render(&mut r, Some(&k), Some(LiveView::new(&f, &s)), &themed(), 72, false);
+        RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 200, 255])).save(&icon).unwrap();
+        r.clear_cache();
+        art.refresh();
+        assert!(art.bases.is_empty());
+        let img = art.render(&mut r, Some(&k), Some(LiveView::new(&f, &s)), &themed(), 72, false);
+        assert_eq!(px(&img, 36, 20), Rgb(0, 0, 200), "the new icon is drawn");
+        let _ = std::fs::remove_file(&icon);
     }
 }
