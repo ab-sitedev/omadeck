@@ -268,3 +268,11 @@ one sample per pixel column.
 - `examples/key-art.rs` with the Starship theme: warn is its yellow `#ffc27a` (pale against the
   orange accent), crit its red `#ff5f4a`; spark columns past a threshold are coloured, earlier
   ones keep the accent; `tint_value` colours the value. ✅
+- Installed build, Stats page with CPU and GPU util as `spark`, RAM and GPU temp as `gauge`
+  (temp `warn = 0.75`, `crit = 0.9`), under a CUDA load (`ffmpeg … bilateral_cuda` on 4K
+  frames): after 76 s the daemon-drawn snapshot (102 ms) shows a full GPU graph at 99 % and
+  71 °C (below warn, so the accent). 12 s after the load stopped: the graph steps down to 0 % at
+  the right edge, 53 °C. Weather and time keys unchanged. ✅ (2026-11-30)
+- Not yet run: a GIF key on the deck under `RUST_LOG=omadeckd=debug` (frames at its own delays,
+  stopping when the page is left); a key press while 8+ keys animate; the GPU temp gauge
+  actually crossing 75 °C.
