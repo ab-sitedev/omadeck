@@ -8,6 +8,9 @@ use omadeck_core::live::LiveFace;
 
 use super::Sink;
 
+/// A source that samples on its own schedule: asking it to report now changes nothing.
+impl super::Source for Ticker {}
+
 pub struct Ticker {
     /// Dropping this wakes the thread, which then exits.
     _stop: mpsc::Sender<()>,

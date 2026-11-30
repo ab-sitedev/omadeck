@@ -13,6 +13,9 @@ use anyhow::{Context, Result, bail};
 use crate::config::Action;
 use crate::paths;
 
+mod then;
+pub use then::{Done, run_then};
+
 pub fn run(action: &Action) -> Result<()> {
     match action {
         Action::None => Ok(()),
@@ -85,8 +88,12 @@ fn spawn(mut cmd: Command) -> Result<()> {
     let desc = format!("{cmd:?}");
     log::info!("exec {desc}");
     let mut child = cmd.spawn().with_context(|| format!("failed to start {desc}"))?;
+    let done = then::take();
     thread::spawn(move || {
         let _ = child.wait();
+        if let Some(done) = done {
+            done();
+        }
     });
     Ok(())
 }

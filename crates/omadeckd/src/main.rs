@@ -351,7 +351,7 @@ fn run() -> Result<()> {
                             hub.publish(Event::KeyDown { index: i, page: nav.current().map(str::to_string) });
                             let k = cfg.key(nav.current(), i);
                             if let Some(missed) = hold.press(i, k.and_then(|k| k.on_release.as_ref())) {
-                                fire(&worker, &hub, i, &missed);
+                                fire(&worker, &hub, i, &missed, live.after(i, Instant::now()));
                             }
                             let Some(k) = k else { continue };
                             log::info!("key {i}: {}", k.action.summary());
@@ -360,7 +360,7 @@ fn run() -> Result<()> {
                                 Action::Page { page } => Err(anyhow::anyhow!("there's no page named “{page}”")),
                                 Action::Back => Ok(nav.back()),
                                 a => {
-                                    fire(&worker, &hub, i, a);
+                                    fire(&worker, &hub, i, a, live.after(i, Instant::now()));
                                     Ok(false)
                                 }
                             };
@@ -379,7 +379,7 @@ fn run() -> Result<()> {
                             hub.publish(Event::KeyUp { index: i });
                             if let Some(a) = hold.release(i) {
                                 log::info!("key {i} released: {}", a.summary());
-                                fire(&worker, &hub, i, &a);
+                                fire(&worker, &hub, i, &a, live.after(i, Instant::now()));
                             }
                         }
                         _ => {}
@@ -391,7 +391,7 @@ fn run() -> Result<()> {
                 log::warn!("lost {} ({e}); waiting for it to come back", d.info.model);
                 for (i, a) in hold.drain() {
                     log::info!("key {i} was held when the deck went away; releasing: {}", a.summary());
-                    fire(&worker, &hub, i, &a);
+                    fire(&worker, &hub, i, &a, None);
                 }
                 deck = None;
                 pressed.clear();
@@ -424,11 +424,21 @@ fn ms(d: Duration) -> f64 {
 }
 
 /// Run key `i`'s action, reporting a failure to the log and the configurator. Hyprland actions
-/// go to the worker: `hyprctl` waits for Hyprland's answer, and the deck shouldn't.
-fn fire(worker: &Worker, hub: &Hub, i: u8, a: &Action) {
-    if let Action::Hyprland { .. } = a {
-        worker.run(i, a.clone());
-    } else if let Err(e) = action::run(a) {
+/// go to the worker: `hyprctl` waits for Hyprland's answer, and the deck shouldn't. `then` is
+/// called once the action has finished (a state key re-reads its state).
+fn fire(worker: &Worker, hub: &Hub, i: u8, a: &Action, then: Option<action::Done>) {
+    let res = match (a, then) {
+        (Action::Hyprland { .. }, then) => {
+            match then {
+                Some(done) => worker.run_then(i, a.clone(), done),
+                None => worker.run(i, a.clone()),
+            }
+            return;
+        }
+        (_, Some(done)) => action::run_then(a, done),
+        (_, None) => action::run(a),
+    };
+    if let Err(e) = res {
         log::warn!("key {i}: {e:#}");
         hub.publish(Event::ActionFailed { index: i, message: format!("{e:#}") });
     }

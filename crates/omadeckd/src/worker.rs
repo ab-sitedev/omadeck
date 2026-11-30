@@ -5,18 +5,25 @@ use std::sync::mpsc;
 
 use omadeck_core::{Action, action};
 
+/// A key, its action, and who to tell when it has run (a state key).
+type Job = (u8, Action, Option<action::Done>);
+
 pub struct Worker {
-    jobs: mpsc::Sender<(u8, Action)>,
+    jobs: mpsc::Sender<Job>,
     failures: mpsc::Receiver<(u8, String)>,
 }
 
 impl Worker {
     pub fn start() -> std::io::Result<Self> {
-        let (jobs, rx) = mpsc::channel::<(u8, Action)>();
+        let (jobs, rx) = mpsc::channel::<Job>();
         let (tx, failures) = mpsc::channel();
         std::thread::Builder::new().name("actions".into()).spawn(move || {
-            for (key, act) in rx {
-                if let Err(e) = action::run(&act)
+            for (key, act, done) in rx {
+                let res = match done {
+                    Some(done) => action::run_then(&act, done),
+                    None => action::run(&act),
+                };
+                if let Err(e) = res
                     && tx.send((key, format!("{e:#}"))).is_err()
                 {
                     break;
@@ -28,7 +35,12 @@ impl Worker {
 
     /// Queue key `key`'s action.
     pub fn run(&self, key: u8, act: Action) {
-        let _ = self.jobs.send((key, act));
+        let _ = self.jobs.send((key, act, None));
+    }
+
+    /// Queue key `key`'s action, and call `done` once it has run.
+    pub fn run_then(&self, key: u8, act: Action, done: action::Done) {
+        let _ = self.jobs.send((key, act, Some(done)));
     }
 
     /// Actions that failed since the last call, with their key.
@@ -71,5 +83,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(keys, (0..20).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn a_queued_action_says_when_it_has_run() {
+        let w = Worker::start().unwrap();
+        let (tx, rx) = mpsc::channel();
+        w.run_then(2, Action::Hyprland { dispatch: String::new() }, Box::new(move || tx.send(()).unwrap()));
+        rx.recv_timeout(Duration::from_secs(2)).expect("done was never called");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while w.failures().next().is_none() {
+            assert!(Instant::now() < deadline, "the failure still comes back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

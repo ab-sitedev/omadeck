@@ -7,12 +7,18 @@
 //! Commands run with `sh -c` in the config directory, in their own process group, which is
 //! killed when the key stops being live. Their stderr goes to the daemon's (the journal).
 //!
+//! A source can be asked to report now (a state key's action has finished, see
+//! `docs/design/state-keys.md`): a long-running command gets a newline on its stdin, which is
+//! a pipe kept open for that; an interval command is run at once, or straight after the run in
+//! progress.
+//!
 //! The same supervisor runs other long-running programs whose output is read line by line
 //! (`nvidia-smi` for the `gpu` source): see [`Spec`].
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,9 +39,32 @@ const KILL_AFTER: Duration = Duration::from_secs(2);
 
 /// A running command source. Dropping it stops the command.
 pub struct Running {
+    /// Dropped to stop the supervisor; a message asks an interval command to run now.
     stop: Option<mpsc::Sender<()>>,
     /// The process group of the run in progress.
     group: Arc<Mutex<Option<i32>>>,
+    /// The stdin of a long-running command's run in progress, if it takes requests.
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    interval: Option<Duration>,
+}
+
+impl super::Source for Running {
+    /// Ask for a fresh reading. Never blocks: a command that doesn't read its stdin, or whose
+    /// pipe is full or closed, just doesn't get this one.
+    fn refresh(&self) {
+        match self.interval {
+            Some(_) => {
+                if let Some(stop) = &self.stop {
+                    let _ = stop.send(());
+                }
+            }
+            None => {
+                if let Some(stdin) = self.stdin.lock().unwrap().as_mut() {
+                    let _ = stdin.write(b"\n");
+                }
+            }
+        }
+    }
 }
 
 impl Drop for Running {
@@ -107,6 +136,9 @@ pub struct Spec {
     /// The program and its arguments.
     pub argv: Vec<String>,
     pub parse: Parse,
+    /// Whether a long-running run gets a pipe on stdin for requests to report now (a newline
+    /// each); otherwise its stdin is `/dev/null`.
+    pub requests: bool,
 }
 
 impl Spec {
@@ -116,6 +148,7 @@ impl Spec {
             name: format!("live command `{command}`"),
             argv: vec!["sh".into(), "-c".into(), command.into()],
             parse: Box::new(LiveFace::from_line),
+            requests: true,
         }
     }
 }
@@ -134,13 +167,23 @@ pub fn start_spec(
 ) -> Result<Running, String> {
     let (stop, stopped) = mpsc::channel::<()>();
     let group = Arc::new(Mutex::new(None));
-    let sup = Supervisor { spec, interval, sink, stopped, group: group.clone(), logged: None };
+    let stdin = Arc::new(Mutex::new(None));
+    let sup = Supervisor {
+        spec,
+        interval,
+        sink,
+        stopped,
+        group: group.clone(),
+        stdin: stdin.clone(),
+        logged: None,
+        asked: false,
+    };
     let wait = first_wait(interval, last, Instant::now());
     std::thread::Builder::new()
         .name("live-command".into())
         .spawn(move || sup.run(wait))
         .map_err(|e| format!("couldn't start a thread: {e}"))?;
-    Ok(Running { stop: Some(stop), group })
+    Ok(Running { stop: Some(stop), group, stdin, interval })
 }
 
 /// One face from `command` for `omadeckd snapshot`: its first line, if it prints one soon.
@@ -170,8 +213,11 @@ struct Supervisor {
     sink: Sink,
     stopped: mpsc::Receiver<()>,
     group: Arc<Mutex<Option<i32>>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     /// The last problem logged, so a command failing every run is logged once.
     logged: Option<String>,
+    /// An interval command was asked to run now while a run was in progress.
+    asked: bool,
 }
 
 impl Supervisor {
@@ -207,13 +253,27 @@ impl Supervisor {
         }
     }
 
-    /// Wait `d`; false if the source was stopped meanwhile.
-    fn sleep(&self, d: Duration) -> bool {
-        matches!(self.stopped.recv_timeout(d), Err(RecvTimeoutError::Timeout))
+    /// Wait `d`, or until asked to run now; false if the source was stopped meanwhile.
+    fn sleep(&mut self, d: Duration) -> bool {
+        if std::mem::take(&mut self.asked) {
+            return !self.stop_requested();
+        }
+        match self.stopped.recv_timeout(d) {
+            Err(RecvTimeoutError::Timeout) => true,
+            Ok(()) => !self.stop_requested(),
+            Err(RecvTimeoutError::Disconnected) => false,
+        }
     }
 
-    fn stop_requested(&self) -> bool {
-        matches!(self.stopped.try_recv(), Err(mpsc::TryRecvError::Disconnected))
+    /// Whether the source was stopped. Notes any request to run now that came meanwhile.
+    fn stop_requested(&mut self) -> bool {
+        loop {
+            match self.stopped.try_recv() {
+                Ok(()) => self.asked = true,
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => return true,
+            }
+        }
     }
 
     /// Log a problem the first time it happens; clear it after a clean run.
@@ -232,10 +292,11 @@ impl Supervisor {
 
     fn run_once(&mut self) -> Run {
         let (program, args) = self.spec.argv.split_first().expect("a Spec names a program");
+        let requests = self.spec.requests && self.interval.is_none();
         let mut child = match Command::new(program)
             .args(args)
             .current_dir(paths::config_dir())
-            .stdin(Stdio::null())
+            .stdin(if requests { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .process_group(0)
@@ -246,6 +307,10 @@ impl Supervisor {
         };
         let group = child.id() as i32;
         *self.group.lock().unwrap() = Some(group);
+        if let Some(stdin) = child.stdin.take() {
+            set_nonblocking(&stdin);
+            *self.stdin.lock().unwrap() = Some(stdin);
+        }
         // Stopped between the spawn and the line above: nobody else will end this run.
         if self.stop_requested() {
             terminate(group);
@@ -261,12 +326,26 @@ impl Supervisor {
                 break;
             }
         }
+        // Closing stdin tells anything left reading it that nobody will ask again.
+        *self.stdin.lock().unwrap() = None;
         let status = child.wait();
         *self.group.lock().unwrap() = None;
         match status {
             _ if unwanted => Run::Unwanted,
             Ok(s) => Run::Exited(s),
             Err(e) => Run::Failed(format!("couldn't be waited for: {e}")),
+        }
+    }
+}
+
+/// Writes to `stdin` fail at once instead of waiting when its pipe is full.
+fn set_nonblocking(stdin: &ChildStdin) {
+    let fd = stdin.as_raw_fd();
+    // SAFETY: fcntl on a file descriptor this process owns; no memory is passed.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
     }
 }
@@ -326,6 +405,7 @@ mod tests {
             parse: Box::new(|l| {
                 l.parse::<u8>().ok().map(|n| LiveFace { text: Some(format!("#{n}")), ..Default::default() })
             }),
+            requests: false,
         };
         let _r = start_spec(spec, None, None, sink).unwrap();
         assert_eq!(next_text(&rx), "#7", "the line the parser skipped shouldn't be a face");
@@ -418,5 +498,59 @@ mod tests {
         assert_eq!(read_line(&mut r).map(|l| l.len()), Some(MAX_LINE));
         assert_eq!(read_line(&mut r).as_deref(), Some("next"));
         assert_eq!(read_line(&mut r), None);
+    }
+
+    use super::super::Source;
+
+    #[test]
+    fn a_long_running_command_is_asked_to_report_with_a_line_on_stdin() {
+        let (sink, rx) = sink();
+        let r = start("echo start; while read -r _; do echo asked; done", None, None, sink).unwrap();
+        assert_eq!(next_text(&rx), "start");
+        r.refresh();
+        assert_eq!(next_text(&rx), "asked");
+        r.refresh();
+        assert_eq!(next_text(&rx), "asked");
+    }
+
+    #[test]
+    fn asking_a_command_that_never_reads_its_stdin_does_not_block() {
+        let (sink, rx) = sink();
+        let r = start("echo up; sleep 30", None, None, sink).unwrap();
+        assert_eq!(next_text(&rx), "up");
+        let t0 = Instant::now();
+        // Far more than a pipe holds (64 KiB).
+        for _ in 0..200_000 {
+            r.refresh();
+        }
+        assert!(t0.elapsed() < Duration::from_secs(2), "asking blocked ({:?})", t0.elapsed());
+    }
+
+    #[test]
+    fn an_interval_command_asked_to_report_runs_at_once() {
+        let (sink, rx) = sink();
+        let r = start("echo run", Some(Duration::from_secs(600)), None, sink).unwrap();
+        assert_eq!(next_text(&rx), "run");
+        r.refresh();
+        assert_eq!(next_text(&rx), "run", "not 10 minutes later");
+    }
+
+    #[test]
+    fn an_interval_command_asked_during_a_run_runs_again_when_it_ends() {
+        let (sink, rx) = sink();
+        let r = start("echo run; sleep 0.3", Some(Duration::from_secs(600)), None, sink).unwrap();
+        assert_eq!(next_text(&rx), "run");
+        r.refresh();
+        r.refresh();
+        assert_eq!(next_text(&rx), "run");
+        assert!(rx.recv_timeout(Duration::from_millis(800)).is_err(), "two requests during a run are one rerun");
+    }
+
+    #[test]
+    fn an_interval_command_gets_no_requests_on_stdin() {
+        let (sink, rx) = sink();
+        let _r = start("if read -r _; then echo got; else echo eof; fi", Some(Duration::from_secs(600)), None, sink)
+            .unwrap();
+        assert_eq!(next_text(&rx), "eof");
     }
 }

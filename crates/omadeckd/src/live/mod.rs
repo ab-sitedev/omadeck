@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use omadeck_core::art::{self, History, KeyArt, LiveView};
 use omadeck_core::live::{Display, LiveFace, LiveSource, SourceKind};
 use omadeck_core::render::RgbaImage;
-use omadeck_core::{Config, KeyConfig, Renderer, Style};
+use omadeck_core::{Config, KeyConfig, Renderer, Style, action};
 
 use crate::anim::{self, Anim, Budget};
 use crate::sched::Scheduler;
@@ -46,8 +46,17 @@ impl Sink {
     }
 }
 
+/// A running source; dropping it stops the source.
+pub trait Source: Send {
+    /// Report now: a state key's action has finished (see `docs/design/state-keys.md`). Sources
+    /// that sample on their own schedule ignore it.
+    fn refresh(&self) {}
+}
+
+impl Source for () {}
+
 /// Keeps a source running; dropping it stops the source.
-pub type Handle = Box<dyn Send>;
+pub type Handle = Box<dyn Source>;
 
 /// Starts a source, given when its key last reported (on an earlier visit to the page), or
 /// says why it can't (logged by the caller).
@@ -56,8 +65,15 @@ pub type Starter = Box<dyn FnMut(&LiveSource, Sink, Option<Instant>) -> Result<H
 struct Running {
     id: u64,
     source: LiveSource,
-    _handle: Handle,
+    handle: Handle,
 }
+
+/// How long a state key's action may run and still count as answered by the next face.
+const PRESS_LIMIT: Duration = Duration::from_secs(10);
+/// How long after a state key's action finishes its faces are still painted at once.
+const ANSWER_WINDOW: Duration = Duration::from_secs(1);
+/// How often the deck loop looks for faces while a state key is waiting for one.
+const URGENT_LOOK: Duration = Duration::from_millis(10);
 
 /// A key's last face and its history, kept while its page isn't shown.
 struct Memo {
@@ -98,6 +114,11 @@ pub struct Live {
     granted: usize,
     /// When each key was last drawn, so due keys go least recently drawn first.
     last_painted: HashMap<u8, Instant>,
+    /// State keys whose action finished, by source id: they're asked to report now.
+    finished_tx: mpsc::Sender<(u64, u8)>,
+    finished_rx: mpsc::Receiver<(u64, u8)>,
+    /// State keys answering a press, until when: their faces are painted at once.
+    urgent: HashMap<u8, Instant>,
 }
 
 impl Live {
@@ -111,6 +132,7 @@ impl Live {
 
     pub fn with_starter(start: Starter) -> Self {
         let (tx, rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
         Self {
             start,
             next_id: 0,
@@ -129,7 +151,22 @@ impl Live {
             budget: Budget::default(),
             granted: 0,
             last_painted: HashMap::new(),
+            finished_tx,
+            finished_rx,
+            urgent: HashMap::new(),
         }
+    }
+
+    /// Key `i` was pressed or let go and is about to run an action. For a state key, the
+    /// `done` to run it with: when the action finishes, the key's source is asked to report
+    /// now. Until then (and a moment after), its faces are painted as soon as they come.
+    pub fn after(&mut self, i: u8, now: Instant) -> Option<action::Done> {
+        let r = self.running.get(&i).filter(|r| !r.source.states.is_empty())?;
+        self.urgent.insert(i, now + PRESS_LIMIT);
+        let (tx, id) = (self.finished_tx.clone(), r.id);
+        Some(Box::new(move || {
+            let _ = tx.send((id, i));
+        }))
     }
 
     /// The deck's layout: how many keys it has (keys past that aren't live) and their size,
@@ -230,7 +267,7 @@ impl Live {
                         m.history.catch_up(Instant::now());
                         self.sched.offer_rev(i, m.face.clone(), rev(&source, &m.history), source.min_gap());
                     }
-                    self.running.insert(i, Running { id, source, _handle: handle });
+                    self.running.insert(i, Running { id, source, handle });
                 }
                 Err(e) => log::warn!("key {i}: couldn't start its live source: {e}"),
             }
@@ -239,12 +276,28 @@ impl Live {
 
     /// Take in the faces sources sent since the last call, and GIFs decoded since.
     pub fn pump(&mut self) {
+        self.pump_at(Instant::now());
+    }
+
+    fn pump_at(&mut self, now: Instant) {
         if self.art.poll() {
-            self.anim.decoded(Instant::now());
+            self.anim.decoded(now);
         }
+        // State keys whose action finished: ask their source for the state it's in now.
+        for (id, i) in self.finished_rx.try_iter() {
+            if let Some(r) = self.running.get(&i).filter(|r| r.id == id) {
+                log::debug!("key {i}: action finished; asking its source to report");
+                r.handle.refresh();
+                self.urgent.insert(i, now + ANSWER_WINDOW);
+            }
+        }
+        self.urgent.retain(|i, until| *until > now && self.running.contains_key(i));
         for m in self.rx.try_iter() {
             // A face from a source that has since been stopped or replaced is stale.
             let Some(r) = self.running.get(&m.index).filter(|r| r.id == m.id) else { continue };
+            if self.urgent.contains_key(&m.index) {
+                self.sched.hurry(m.index, now);
+            }
             let key_px = self.key_px as usize;
             let memo = self.memory.entry((self.page.clone(), m.index)).or_insert_with(|| Memo {
                 source: r.source.clone(),
@@ -280,7 +333,11 @@ impl Live {
 
     /// How long the deck loop may wait for button presses before looking here again.
     pub fn wait(&self, now: Instant, cap: Duration) -> Duration {
-        let w = self.sched.wait(now, cap).min(self.anim.wait(now, cap));
+        let mut w = self.sched.wait(now, cap).min(self.anim.wait(now, cap));
+        if !self.urgent.is_empty() {
+            // A state key is waiting for its answer, which can't wake the loop.
+            w = w.min(URGENT_LOOK);
+        }
         // Something is due: as soon as the budget allows.
         if w.is_zero() { self.budget.wait(now).min(cap) } else { w }
     }
@@ -779,5 +836,141 @@ mod tests {
         live.reconcile(&config("[[key]]\nindex = 20\n[key.source]\ntype = \"cpu\"\n"), None);
         assert!(started.borrow().is_empty());
         assert_eq!(live.wait(Instant::now(), Duration::from_millis(100)), Duration::from_millis(100));
+    }
+
+    /// A fake source that counts how often it was asked to report.
+    struct Probe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Source for Probe {
+        fn refresh(&self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    type Asked = Vec<std::sync::Arc<std::sync::atomic::AtomicUsize>>;
+
+    /// Like `fake`, with every source a `Probe`: `asked()[n]` counts the nth start's requests.
+    fn fake_probes() -> (Live, Started, Rc<RefCell<Asked>>) {
+        let started: Started = Rc::new(RefCell::new(Vec::new()));
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let (log, counters) = (started.clone(), asked.clone());
+        let mut live = Live::with_starter(Box::new(move |_, sink: Sink, last| {
+            let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            counters.borrow_mut().push(n.clone());
+            log.borrow_mut().push((sink.index, sink, last));
+            Ok(Box::new(Probe(n)) as Handle)
+        }));
+        live.active = true;
+        (live, started, asked)
+    }
+
+    fn times_asked(asked: &Rc<RefCell<Asked>>, n: usize) -> usize {
+        asked.borrow()[n].load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    const MUTE_ON_10: &str = "[[key]]\nindex = 10\nglyph = \"f075f\"\n[key.source]\ntype = \"command\"\n\
+                              command = \"live/mute-watch.sh\"\n[key.states.on]\nbackground = \"error\"\n";
+
+    fn state(s: &str) -> LiveFace {
+        LiveFace { state: Some(s.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn only_a_state_keys_action_is_followed_up() {
+        let (mut live, _, _) = fake_probes();
+        live.reconcile(&config(&format!("{MUTE_ON_10}{CPU_ON_3}")), None);
+        let now = Instant::now();
+        assert!(live.after(10, now).is_some(), "the state key");
+        assert!(live.after(3, now).is_none(), "a live key without states");
+        assert!(live.after(5, now).is_none(), "a key that isn't live");
+    }
+
+    #[test]
+    fn when_a_state_keys_action_finishes_its_source_is_asked_to_report() {
+        let (mut live, _, asked) = fake_probes();
+        live.reconcile(&config(MUTE_ON_10), None);
+        let done = live.after(10, Instant::now()).unwrap();
+        live.pump();
+        assert_eq!(times_asked(&asked, 0), 0, "not while the action is still running");
+        done();
+        live.pump();
+        assert_eq!(times_asked(&asked, 0), 1);
+        live.pump();
+        assert_eq!(times_asked(&asked, 0), 1, "once per finished action");
+    }
+
+    #[test]
+    fn an_action_that_finishes_after_its_source_was_replaced_asks_nothing() {
+        let (mut live, _, asked) = fake_probes();
+        live.reconcile(&config(MUTE_ON_10), None);
+        let done = live.after(10, Instant::now()).unwrap();
+        live.reconcile(&config(&MUTE_ON_10.replace("mute-watch.sh", "mute-watch.sh input")), None);
+        done();
+        live.pump();
+        assert_eq!((times_asked(&asked, 0), times_asked(&asked, 1)), (0, 0));
+    }
+
+    #[test]
+    fn a_state_keys_answer_to_a_press_is_painted_at_once_whatever_its_cap() {
+        let (mut live, started, _) = fake_probes();
+        live.reconcile(&config(MUTE_ON_10), None);
+        let t0 = Instant::now();
+        started.borrow()[0].1.send(state("off"));
+        live.pump_at(t0);
+        live.painted(10, t0);
+        // Without a press, a change this soon waits for the cap (4 fps: 250 ms).
+        started.borrow()[0].1.send(state("on"));
+        live.pump_at(t0);
+        assert!(live.due(t0 + Duration::from_millis(10)).is_empty());
+        // A press: the release repaint just now counts toward the cap, but the answer doesn't wait.
+        let done = live.after(10, t0).unwrap();
+        live.painted(10, t0 + Duration::from_millis(5));
+        done();
+        started.borrow()[0].1.send(state("off"));
+        live.pump_at(t0 + Duration::from_millis(10));
+        assert_eq!(live.due(t0 + Duration::from_millis(10)), vec![10]);
+        assert_eq!(face_on(&live, 10), Some(state("off")), "the state the source reported, not a guess");
+    }
+
+    #[test]
+    fn the_loop_looks_often_while_a_state_key_waits_for_its_answer_then_settles() {
+        let (mut live, started, _) = fake_probes();
+        live.reconcile(&config(MUTE_ON_10), None);
+        let t0 = Instant::now();
+        started.borrow()[0].1.send(state("off"));
+        live.pump_at(t0);
+        live.painted(10, t0);
+        let tick = Duration::from_millis(100);
+        assert_eq!(live.wait(t0, tick), tick);
+        let done = live.after(10, t0).unwrap();
+        assert_eq!(live.wait(t0, tick), URGENT_LOOK, "while the action runs");
+        done();
+        live.pump_at(t0 + Duration::from_millis(50));
+        assert_eq!(live.wait(t0, tick), URGENT_LOOK, "just after it finished");
+        live.pump_at(t0 + Duration::from_millis(50) + ANSWER_WINDOW + Duration::from_millis(1));
+        assert_eq!(live.wait(t0, tick), tick, "a moment later");
+    }
+
+    #[test]
+    fn an_action_that_never_finishes_stops_hurrying_the_loop() {
+        let (mut live, _, _) = fake_probes();
+        live.reconcile(&config(MUTE_ON_10), None);
+        let t0 = Instant::now();
+        let _done = live.after(10, t0).unwrap();
+        live.pump_at(t0 + PRESS_LIMIT + Duration::from_millis(1));
+        assert_eq!(live.wait(t0, Duration::from_millis(100)), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn changing_only_a_keys_states_does_not_restart_its_source() {
+        let (mut live, started, _) = fake_probes();
+        live.reconcile(&config(MUTE_ON_10), None);
+        live.reconcile(&config(&MUTE_ON_10.replace("\"error\"", "\"accent\"")), None);
+        assert_eq!(started.borrow().len(), 1);
+        assert_eq!(
+            live.running[&10].source.states.get(Some("on")).unwrap().background,
+            Some(omadeck_core::live::state::Colour::Theme(omadeck_core::live::state::Role::Accent)),
+            "the new look is used"
+        );
     }
 }

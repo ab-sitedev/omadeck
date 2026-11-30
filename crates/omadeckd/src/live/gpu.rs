@@ -92,7 +92,7 @@ fn reader(index: u8, show: GpuShow) -> command::Parse {
 }
 
 fn spec(index: u8, show: GpuShow, gpu: u32, interval: Duration) -> Spec {
-    Spec { name: "nvidia-smi".into(), argv: argv(gpu, interval), parse: reader(index, show) }
+    Spec { name: "nvidia-smi".into(), argv: argv(gpu, interval), parse: reader(index, show), requests: false }
 }
 
 pub fn start(show: GpuShow, gpu: u32, interval: Duration, sink: Sink) -> Result<command::Running, String> {

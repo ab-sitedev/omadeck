@@ -56,6 +56,16 @@ impl Scheduler {
         }
     }
 
+    /// Let key `i`'s next face be painted as soon as it's offered, whatever its cap: a state
+    /// key answering a press.
+    pub fn hurry(&mut self, i: u8, now: Instant) {
+        if let Some(s) = self.keys.get_mut(&i)
+            && let (Some(t), Some(early)) = (s.painted_at, now.checked_sub(s.min_gap))
+        {
+            s.painted_at = Some(t.min(early));
+        }
+    }
+
     /// Keys whose face changed since they were last drawn and whose cap allows a repaint.
     pub fn due(&self, now: Instant) -> Vec<u8> {
         self.keys
@@ -274,5 +284,30 @@ mod tests {
         s.retain(|i| i == 4);
         assert_eq!(s.due(Instant::now()), vec![4]);
         assert_eq!(s.face(3), None);
+    }
+
+    #[test]
+    fn a_hurried_key_is_painted_at_once_whatever_its_cap() {
+        let mut s = Scheduler::default();
+        let t0 = Instant::now();
+        s.offer(3, text("off"), GAP);
+        s.painted(3, t0);
+        s.offer(3, text("on"), GAP);
+        assert!(s.due(t0 + ms(10)).is_empty());
+        s.hurry(3, t0 + ms(10));
+        assert_eq!(s.due(t0 + ms(10)), vec![3]);
+    }
+
+    #[test]
+    fn hurrying_an_up_to_date_key_does_not_spin_the_loop() {
+        let mut s = Scheduler::default();
+        let t0 = Instant::now();
+        s.offer(3, text("off"), GAP);
+        s.painted(3, t0);
+        s.hurry(3, t0 + ms(10));
+        assert!(s.due(t0 + ms(10)).is_empty());
+        assert_eq!(s.wait(t0 + ms(10), TICK), TICK.min(GAP / 2));
+        s.hurry(4, t0);
+        assert!(s.due(t0).is_empty(), "a key with no face yet is left alone");
     }
 }
