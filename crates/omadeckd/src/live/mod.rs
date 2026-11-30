@@ -5,8 +5,11 @@
 //! loop's thread. Nothing runs while no deck is connected. Each key's last face is remembered
 //! per page, so coming back to a page (or reconnecting the deck) shows it at once.
 
+mod clock;
 mod command;
 mod cpu;
+mod gpu;
+mod ram;
 mod ticker;
 
 use std::collections::{BTreeMap, HashMap};
@@ -197,16 +200,22 @@ impl Live {
 fn start(source: &LiveSource, sink: Sink, last: Option<Instant>) -> Result<Handle, String> {
     match &source.kind {
         SourceKind::Cpu { interval } => Ok(Box::new(cpu::start(*interval, sink)?)),
+        SourceKind::Ram { interval, show } => Ok(Box::new(ram::start(*interval, *show, sink)?)),
+        SourceKind::Gpu { interval, show, gpu } => Ok(Box::new(gpu::start(*show, *gpu, *interval, sink)?)),
+        SourceKind::Clock { format } => Ok(Box::new(clock::start(format, sink)?)),
         SourceKind::Command { command, interval } => Ok(Box::new(command::start(command, *interval, last, sink)?)),
         SourceKind::Unknown { kind } => Err(format!("unknown source “{kind}”")),
     }
 }
 
 /// One face for `source` right now, for `omadeckd snapshot`. May take a moment (CPU usage is
-/// measured over a short span; a command gets a few seconds for its first line).
+/// measured over a short span; a command or `nvidia-smi` gets a few seconds for its first line).
 pub fn sample_once(index: u8, source: &LiveSource) -> Option<LiveFace> {
     let face = match &source.kind {
         SourceKind::Cpu { .. } => cpu::sample_once()?,
+        SourceKind::Ram { show, .. } => ram::sample_once(*show)?,
+        SourceKind::Gpu { interval, show, gpu } => gpu::sample_once(index, *show, *gpu, *interval)?,
+        SourceKind::Clock { format } => clock::sample_once(format)?,
         SourceKind::Command { command, interval } => command::sample_once(index, command, *interval)?,
         SourceKind::Unknown { .. } => return None,
     };

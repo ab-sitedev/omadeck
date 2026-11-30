@@ -22,6 +22,11 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo
   `[key.source]` table updates its face over time. Only changed keys are repainted, each no
   more often than its `max_fps`.
   - `cpu` source: total CPU busy %, with a bar along the bottom edge.
+  - `ram` source: memory in use as a percent or in GiB, with a bar.
+  - `gpu` source: NVIDIA utilisation, VRAM or temperature, from one long-running
+    `nvidia-smi -lms` per key; a missing or failing `nvidia-smi` is logged once.
+  - `clock` source: local time in a small strftime subset, repainted on the minute (or the
+    second, if the format shows seconds).
   - `command` source: a shell command whose output lines (JSON or plain text) set the key's
     text, caption, glyph or icon, colours and progress bar. Long-running, or re-run every
     `interval_ms`. Example: `examples/live/weather.sh`.
@@ -43,5 +48,5 @@ Keep this list current; it's what to look at when a rebase conflicts.
 | `crates/omadeckd/Cargo.toml`, `Cargo.lock` | `libc` (already in the lock; used to signal a command's process group) |
 
 Fork-only files: `FORK.md`, `CLAUDE.md`, `docs/design/live-keys.md`,
-`crates/omadeck-core/src/live.rs`, `crates/omadeckd/src/sched.rs`, `crates/omadeckd/src/live/`,
+`crates/omadeck-core/src/live.rs`, `crates/omadeck-core/src/live/`, `crates/omadeckd/src/sched.rs`, `crates/omadeckd/src/live/`,
 `examples/live/`.

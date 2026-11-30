@@ -6,6 +6,9 @@
 //!
 //! Commands run with `sh -c` in the config directory, in their own process group, which is
 //! killed when the key stops being live. Their stderr goes to the daemon's (the journal).
+//!
+//! The same supervisor runs other long-running programs whose output is read line by line
+//! (`nvidia-smi` for the `gpu` source): see [`Spec`].
 
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
@@ -94,10 +97,44 @@ pub fn first_wait(interval: Option<Duration>, last: Option<Instant>, now: Instan
     }
 }
 
+/// Turns one line of a program's output into a face (`None`: nothing to show for it).
+pub type Parse = Box<dyn FnMut(&str) -> Option<LiveFace> + Send>;
+
+/// A program to supervise and how to read its output.
+pub struct Spec {
+    /// How log messages name it: "live command `…`", "nvidia-smi".
+    pub name: String,
+    /// The program and its arguments.
+    pub argv: Vec<String>,
+    pub parse: Parse,
+}
+
+impl Spec {
+    /// A command source: `sh -c command`, its lines read with the line protocol.
+    pub fn shell(command: &str) -> Self {
+        Self {
+            name: format!("live command `{command}`"),
+            argv: vec!["sh".into(), "-c".into(), command.into()],
+            parse: Box::new(LiveFace::from_line),
+        }
+    }
+}
+
 pub fn start(command: &str, interval: Option<Duration>, last: Option<Instant>, sink: Sink) -> Result<Running, String> {
+    start_spec(Spec::shell(command), interval, last, sink)
+}
+
+/// Run `spec` the way a command source runs: re-run every `interval`, or kept running and
+/// restarted with backoff.
+pub fn start_spec(
+    spec: Spec,
+    interval: Option<Duration>,
+    last: Option<Instant>,
+    sink: Sink,
+) -> Result<Running, String> {
     let (stop, stopped) = mpsc::channel::<()>();
     let group = Arc::new(Mutex::new(None));
-    let sup = Supervisor { command: command.to_string(), interval, sink, stopped, group: group.clone(), logged: None };
+    let sup = Supervisor { spec, interval, sink, stopped, group: group.clone(), logged: None };
     let wait = first_wait(interval, last, Instant::now());
     std::thread::Builder::new()
         .name("live-command".into())
@@ -108,8 +145,13 @@ pub fn start(command: &str, interval: Option<Duration>, last: Option<Instant>, s
 
 /// One face from `command` for `omadeckd snapshot`: its first line, if it prints one soon.
 pub fn sample_once(index: u8, command: &str, interval: Option<Duration>) -> Option<LiveFace> {
+    sample_spec(index, Spec::shell(command), interval)
+}
+
+/// The first face `spec` gives, if it gives one within a few seconds.
+pub fn sample_spec(index: u8, spec: Spec, interval: Option<Duration>) -> Option<LiveFace> {
     let (tx, rx) = mpsc::channel();
-    let running = start(command, interval, None, Sink { tx, id: 0, index }).ok()?;
+    let running = start_spec(spec, interval, None, Sink { tx, id: 0, index }).ok()?;
     let face = rx.recv_timeout(SNAPSHOT_WAIT).ok().map(|m| m.face);
     running.kill_now();
     face
@@ -123,7 +165,7 @@ enum Run {
 }
 
 struct Supervisor {
-    command: String,
+    spec: Spec,
     interval: Option<Duration>,
     sink: Sink,
     stopped: mpsc::Receiver<()>,
@@ -179,19 +221,19 @@ impl Supervisor {
         if problem.is_some() && problem != self.logged {
             let restart = if self.interval.is_none() { "; restarting it" } else { "" };
             log::warn!(
-                "key {}: live command `{}` {}{restart}",
+                "key {}: {} {}{restart}",
                 self.sink.index,
-                self.command,
+                self.spec.name,
                 problem.as_deref().unwrap_or_default()
             );
         }
         self.logged = problem;
     }
 
-    fn run_once(&self) -> Run {
-        let mut child = match Command::new("sh")
-            .arg("-c")
-            .arg(&self.command)
+    fn run_once(&mut self) -> Run {
+        let (program, args) = self.spec.argv.split_first().expect("a Spec names a program");
+        let mut child = match Command::new(program)
+            .args(args)
             .current_dir(paths::config_dir())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -211,7 +253,7 @@ impl Supervisor {
         let mut out = BufReader::new(child.stdout.take().expect("stdout is piped"));
         let mut unwanted = false;
         while let Some(line) = read_line(&mut out) {
-            if let Some(face) = LiveFace::from_line(&line)
+            if let Some(face) = (self.spec.parse)(&line)
                 && !self.sink.send(face)
             {
                 unwanted = true;
@@ -273,6 +315,20 @@ mod tests {
         let _r = start("echo 1; echo '{\"text\": \"2\", \"progress\": 0.5}'; echo; echo 3; sleep 30", None, None, sink)
             .unwrap();
         assert_eq!([next_text(&rx), next_text(&rx), next_text(&rx)], ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn a_spec_reads_its_lines_with_its_own_parser() {
+        let (sink, rx) = sink();
+        let spec = Spec {
+            name: "test".into(),
+            argv: vec!["sh".into(), "-c".into(), "echo skip; echo 7; sleep 30".into()],
+            parse: Box::new(|l| {
+                l.parse::<u8>().ok().map(|n| LiveFace { text: Some(format!("#{n}")), ..Default::default() })
+            }),
+        };
+        let _r = start_spec(spec, None, None, sink).unwrap();
+        assert_eq!(next_text(&rx), "#7", "the line the parser skipped shouldn't be a face");
     }
 
     #[test]

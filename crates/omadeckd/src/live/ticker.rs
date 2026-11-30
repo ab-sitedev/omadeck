@@ -22,13 +22,25 @@ pub fn spawn(
     mut tick: impl FnMut() -> Option<LiveFace> + Send + 'static,
     sink: Sink,
 ) -> std::io::Result<Ticker> {
+    spawn_paced(name, first, move || (tick(), every), sink)
+}
+
+/// Like [`spawn`], with `tick` also saying how long to wait before the next call (the clock
+/// waits for the next minute).
+pub fn spawn_paced(
+    name: &str,
+    first: Duration,
+    mut tick: impl FnMut() -> (Option<LiveFace>, Duration) + Send + 'static,
+    sink: Sink,
+) -> std::io::Result<Ticker> {
     let (stop, stopped) = mpsc::channel::<()>();
     std::thread::Builder::new().name(name.into()).spawn(move || {
         let mut wait = first;
         // A message or a dropped `Ticker` both mean stop.
         while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(wait) {
-            wait = every;
-            if let Some(face) = tick()
+            let (face, next) = tick();
+            wait = next;
+            if let Some(face) = face
                 && !sink.send(face)
             {
                 break;

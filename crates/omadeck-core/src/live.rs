@@ -4,6 +4,8 @@
 //! Fork feature; see `docs/design/live-keys.md`. The `source` table lives in the key's
 //! flattened `extra`, so `KeyConfig` is untouched and other omadeck versions keep it on save.
 
+pub mod clock;
+
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -37,6 +39,12 @@ pub struct LiveSource {
 pub enum SourceKind {
     /// Total CPU busy percentage.
     Cpu { interval: Duration },
+    /// Memory in use (`MemTotal − MemAvailable`).
+    Ram { interval: Duration, show: RamShow },
+    /// An NVIDIA GPU's utilisation, VRAM or temperature, from `nvidia-smi`.
+    Gpu { interval: Duration, show: GpuShow, gpu: u32 },
+    /// Local time in a small strftime subset (see [`clock`]).
+    Clock { format: String },
     /// A shell command that prints faces, one line each. With an interval it's run again every
     /// `interval`; without one it keeps running and is restarted if it exits.
     Command { command: String, interval: Option<Duration> },
@@ -78,6 +86,31 @@ impl LiveSource {
                     .ok_or_else(|| anyhow!("a command source needs a `command`"))?;
                 SourceKind::Command { command: command.to_string(), interval: interval(t)? }
             }
+            "ram" => SourceKind::Ram {
+                interval: interval(t)?.unwrap_or(Duration::from_secs(2)),
+                show: choice(t, "show", &[("percent", RamShow::Percent), ("used", RamShow::Used)])?,
+            },
+            "gpu" => SourceKind::Gpu {
+                interval: interval(t)?.unwrap_or(Duration::from_secs(1)),
+                show: choice(t, "show", &[("util", GpuShow::Util), ("mem", GpuShow::Mem), ("temp", GpuShow::Temp)])?,
+                gpu: match t.get("gpu") {
+                    None => 0,
+                    Some(v) => v
+                        .as_integer()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| anyhow!("`gpu` should be a GPU index, like 0"))?,
+                },
+            },
+            "clock" => {
+                let format = match t.get("format") {
+                    None => clock::DEFAULT_FORMAT.to_string(),
+                    Some(v) => {
+                        v.as_str().ok_or_else(|| anyhow!("`format` should be text, like \"%H:%M\""))?.to_string()
+                    }
+                };
+                clock::check(&format)?;
+                SourceKind::Clock { format }
+            }
             other => SourceKind::Unknown { kind: other.to_string() },
         };
         Ok(Self { kind, max_fps, caption })
@@ -91,9 +124,11 @@ impl LiveSource {
     /// How often the source samples, if it samples on a schedule.
     pub fn interval(&self) -> Option<Duration> {
         match &self.kind {
-            SourceKind::Cpu { interval } => Some(*interval),
+            SourceKind::Cpu { interval } | SourceKind::Ram { interval, .. } | SourceKind::Gpu { interval, .. } => {
+                Some(*interval)
+            }
             SourceKind::Command { interval, .. } => *interval,
-            SourceKind::Unknown { .. } => None,
+            SourceKind::Clock { .. } | SourceKind::Unknown { .. } => None,
         }
     }
 
@@ -101,6 +136,11 @@ impl LiveSource {
     pub fn default_glyph(&self) -> Option<&'static str> {
         match self.kind {
             SourceKind::Cpu { .. } => Some("f4bc"),
+            // A memory stick, so it doesn't look like the CPU's chip.
+            SourceKind::Ram { .. } => Some("efc5"),
+            SourceKind::Gpu { show: GpuShow::Temp, .. } => Some("f050f"),
+            SourceKind::Gpu { .. } => Some("f08ae"),
+            SourceKind::Clock { .. } => Some("f0954"),
             SourceKind::Command { .. } | SourceKind::Unknown { .. } => None,
         }
     }
@@ -108,6 +148,11 @@ impl LiveSource {
     pub fn summary(&self) -> String {
         match &self.kind {
             SourceKind::Cpu { interval } => format!("CPU every {} ms", interval.as_millis()),
+            SourceKind::Ram { interval, show } => format!("RAM ({show:?}) every {} ms", interval.as_millis()),
+            SourceKind::Gpu { interval, show, gpu } => {
+                format!("GPU {gpu} ({show:?}) every {} ms", interval.as_millis())
+            }
+            SourceKind::Clock { format } => format!("clock “{format}”"),
             SourceKind::Command { command, interval: Some(i) } => {
                 format!("command `{command}` every {} ms", i.as_millis())
             }
@@ -115,6 +160,36 @@ impl LiveSource {
             SourceKind::Unknown { kind } => format!("“{kind}” (not supported by this version)"),
         }
     }
+}
+
+/// What a `ram` key shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RamShow {
+    /// Percent of memory in use.
+    Percent,
+    /// Memory in use, in GiB.
+    Used,
+}
+
+/// What a `gpu` key shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuShow {
+    /// Utilisation %.
+    Util,
+    /// VRAM in use.
+    Mem,
+    /// Temperature, °C.
+    Temp,
+}
+
+/// One of a fixed set of words; the first is the default.
+fn choice<T: Copy>(t: &toml::Table, name: &str, options: &[(&str, T)]) -> Result<T> {
+    let Some(v) = t.get(name) else { return Ok(options[0].1) };
+    let words: Vec<_> = options.iter().map(|(w, _)| format!("\"{w}\"")).collect();
+    v.as_str()
+        .and_then(|s| options.iter().find(|(w, _)| *w == s))
+        .map(|(_, o)| *o)
+        .ok_or_else(|| anyhow!("`{name}` should be one of {}", words.join(", ")))
 }
 
 fn number(v: &toml::Value) -> Option<f32> {
@@ -442,6 +517,48 @@ mod tests {
         for bad in ["", "command = \"  \"", "command = 3"] {
             let e = source(&format!("type = \"command\"\n{bad}")).unwrap_err();
             assert!(e.to_string().contains("`command`"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn ram_gpu_and_clock_sources_parse_with_defaults() {
+        let ram = source("type = \"ram\"").unwrap();
+        assert_eq!(ram.kind, SourceKind::Ram { interval: Duration::from_secs(2), show: RamShow::Percent });
+        assert_eq!(ram.default_glyph(), Some("efc5"));
+        let gpu = source("type = \"gpu\"").unwrap();
+        assert_eq!(gpu.kind, SourceKind::Gpu { interval: Duration::from_secs(1), show: GpuShow::Util, gpu: 0 });
+        assert_eq!(gpu.default_glyph(), Some("f08ae"));
+        let clock = source("type = \"clock\"").unwrap();
+        assert_eq!(clock.kind, SourceKind::Clock { format: "%H:%M".into() });
+        assert_eq!((clock.interval(), clock.default_glyph()), (None, Some("f0954")));
+    }
+
+    #[test]
+    fn ram_gpu_and_clock_options_are_read() {
+        let ram = source("type = \"ram\"\nshow = \"used\"\ninterval_ms = 500").unwrap();
+        assert_eq!(ram.kind, SourceKind::Ram { interval: Duration::from_millis(500), show: RamShow::Used });
+        let gpu = source("type = \"gpu\"\nshow = \"temp\"\ngpu = 1\ninterval_ms = 2000").unwrap();
+        assert_eq!(gpu.kind, SourceKind::Gpu { interval: Duration::from_secs(2), show: GpuShow::Temp, gpu: 1 });
+        assert_eq!(gpu.default_glyph(), Some("f050f"), "a thermometer for temperature");
+        assert_eq!(source("type = \"gpu\"\nshow = \"mem\"").unwrap().interval(), Some(Duration::from_secs(1)));
+        let clock = source("type = \"clock\"\nformat = \"%-I:%M %p\"").unwrap();
+        assert_eq!(clock.kind, SourceKind::Clock { format: "%-I:%M %p".into() });
+    }
+
+    #[test]
+    fn a_bad_show_gpu_or_format_is_an_error() {
+        for (src, says) in [
+            ("type = \"ram\"\nshow = \"free\"", "\"percent\", \"used\""),
+            ("type = \"gpu\"\nshow = \"fan\"", "\"util\", \"mem\", \"temp\""),
+            ("type = \"gpu\"\nshow = 1", "`show`"),
+            ("type = \"gpu\"\ngpu = -1", "`gpu`"),
+            ("type = \"gpu\"\ngpu = \"0\"", "`gpu`"),
+            ("type = \"clock\"\nformat = \"%Z\"", "%Z"),
+            ("type = \"clock\"\nformat = \"\"", "blank"),
+            ("type = \"clock\"\nformat = 12", "`format`"),
+        ] {
+            let e = source(src).unwrap_err().to_string();
+            assert!(e.contains(says), "{src}: {e}");
         }
     }
 
