@@ -1161,6 +1161,7 @@ dependencies = [
  "anyhow",
  "env_logger",
  "image",
+ "libc",
  "log",
  "notify",
  "omadeck-core",

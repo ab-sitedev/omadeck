@@ -55,6 +55,23 @@ impl Scheduler {
             .collect()
     }
 
+    /// How long the deck loop may wait before it should look again, at most `cap`.
+    ///
+    /// A key holding back a changed face needs a look the moment its cap allows. A key that's
+    /// up to date may get a new face at any time, and the loop can't be woken for it, so it's
+    /// looked at every half gap: frequent enough that a fast key (`max_fps` up to 15) really
+    /// gets its rate, while keys at the default 4 fps leave the wait at `cap`.
+    pub fn wait(&self, now: Instant, cap: Duration) -> Duration {
+        self.keys
+            .values()
+            .map(|s| match s.painted_at {
+                Some(t) if s.painted.as_ref() != Some(&s.latest) => (t + s.min_gap).saturating_duration_since(now),
+                None => Duration::ZERO,
+                Some(_) => s.min_gap / 2,
+            })
+            .fold(cap, Duration::min)
+    }
+
     /// Forget keys for which `keep` is false (their source stopped).
     pub fn retain(&mut self, mut keep: impl FnMut(u8) -> bool) {
         self.keys.retain(|i, _| keep(*i));
@@ -160,6 +177,64 @@ mod tests {
         s.offer(3, text("12%"), GAP);
         assert!(s.due(t0 + ms(400)).is_empty());
         assert_eq!(s.due(t0 + ms(550)), vec![3]);
+    }
+
+    const TICK: Duration = Duration::from_millis(100);
+
+    #[test]
+    fn with_nothing_live_the_loop_waits_a_full_tick() {
+        assert_eq!(Scheduler::default().wait(Instant::now(), TICK), TICK);
+    }
+
+    #[test]
+    fn the_loop_wakes_when_a_held_face_is_allowed() {
+        let mut s = Scheduler::default();
+        let t0 = Instant::now();
+        let gap = Duration::from_secs_f32(1.0 / 15.0);
+        s.offer(3, text("1"), gap);
+        s.painted(3, t0);
+        s.offer(3, text("2"), gap);
+        assert_eq!(s.wait(t0 + ms(10), TICK), (t0 + gap) - (t0 + ms(10)));
+        assert_eq!(s.wait(t0 + ms(200), TICK), Duration::ZERO, "it's overdue");
+    }
+
+    #[test]
+    fn a_face_never_painted_means_no_wait() {
+        let mut s = Scheduler::default();
+        s.offer(3, text("1"), GAP);
+        assert_eq!(s.wait(Instant::now(), TICK), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_fast_key_that_is_up_to_date_is_looked_at_every_half_gap() {
+        let mut s = Scheduler::default();
+        let t0 = Instant::now();
+        let gap = Duration::from_secs_f32(1.0 / 15.0);
+        s.offer(3, text("1"), gap);
+        s.painted(3, t0);
+        assert_eq!(s.wait(t0, TICK), gap / 2);
+    }
+
+    #[test]
+    fn keys_at_the_default_rate_keep_the_full_tick() {
+        let mut s = Scheduler::default();
+        let t0 = Instant::now();
+        s.offer(3, text("1"), GAP);
+        s.painted(3, t0);
+        assert_eq!(s.wait(t0, TICK), TICK);
+    }
+
+    #[test]
+    fn the_soonest_key_sets_the_wait() {
+        let mut s = Scheduler::default();
+        let t0 = Instant::now();
+        s.offer(1, text("1"), GAP);
+        s.offer(2, text("1"), ms(1000));
+        s.painted(1, t0);
+        s.painted(2, t0);
+        s.offer(1, text("2"), GAP);
+        s.offer(2, text("2"), ms(1000));
+        assert_eq!(s.wait(t0 + ms(200), TICK), ms(50));
     }
 
     #[test]

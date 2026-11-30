@@ -177,8 +177,8 @@ fn run() -> Result<()> {
     let mut cfg = load_config();
     let mut renderer = Renderer::new(&cfg.style);
     let mut nav = Nav::default();
+    // Live keys start once a deck is connected.
     let mut live = Live::new();
-    live.reconcile(&cfg, nav.current());
     // Keys held down right now, so a live repaint keeps the pressed look.
     let mut pressed: HashSet<u8> = HashSet::new();
     // A page the configurator asked for that isn't in the config yet (it saves a moment later).
@@ -313,7 +313,8 @@ fn run() -> Result<()> {
             continue;
         };
 
-        match d.reader.read(Some(READ_TIMEOUT)) {
+        // Wake in time for the next live key that's due, if that's sooner.
+        match d.reader.read(Some(live.wait(Instant::now(), READ_TIMEOUT))) {
             Ok(updates) => {
                 for u in updates {
                     match u {
@@ -367,6 +368,7 @@ fn run() -> Result<()> {
                 }
                 deck = None;
                 pressed.clear();
+                live.set_active(false, &cfg, nav.current());
                 last_scan = None;
                 hub.publish(Event::Disconnected);
             }
@@ -455,6 +457,7 @@ fn connect(hid: &mut HidApi, cfg: &Config, page: Option<&str>, renderer: &mut Re
         serial,
         deck.dev.firmware_version().unwrap_or_default()
     );
+    live.set_active(true, cfg, page);
     if let Err(e) = paint_all(&deck, cfg, page, renderer, live) {
         log::warn!("initial paint failed: {e}");
     }
@@ -510,8 +513,7 @@ fn write_key(
     i: u8,
     pressed: bool,
 ) -> Result<()> {
-    let (face, glyph) = live.face(i).map_or((None, None), |(f, g)| (Some(f), g));
-    let img = renderer.render_live(cfg.key(page, i), face, glyph, &cfg.style, d.info.key_size, pressed);
+    let img = renderer.render_live(cfg.key(page, i), live.face(i), &cfg.style, d.info.key_size, pressed);
     d.dev.set_button_image(i, image::DynamicImage::ImageRgba8(img))?;
     live.painted(i, Instant::now());
     Ok(())
@@ -528,7 +530,7 @@ fn snapshot(out: &Path, page: Option<&str>) -> Result<()> {
         .iter()
         .filter_map(|k| {
             let source = omadeck_core::live::LiveSource::of(k)?.ok()?;
-            Some((k.index, (live::sample_once(&source)?, source.default_glyph())))
+            Some((k.index, (live::sample_once(k.index, &source)?, source)))
         })
         .collect();
     let size = 144u32;
@@ -536,8 +538,8 @@ fn snapshot(out: &Path, page: Option<&str>) -> Result<()> {
     let (w, h) = (info.cols as u32 * (size + gap) + gap, info.rows as u32 * (size + gap) + gap);
     let mut canvas = image::RgbaImage::from_pixel(w, h, image::Rgba([10, 10, 12, 255]));
     for i in 0..info.key_count() {
-        let (lf, glyph) = live.get(&i).map_or((None, None), |(f, g)| (Some(f), *g));
-        let face = renderer.render_live(keys.get(i), lf, glyph, &cfg.style, size, false);
+        let lf = live.get(&i).map(|(f, s)| (f, s));
+        let face = renderer.render_live(keys.get(i), lf, &cfg.style, size, false);
         let (r, c) = (i as u32 / info.cols as u32, i as u32 % info.cols as u32);
         image::imageops::overlay(&mut canvas, &face, (gap + c * (size + gap)) as i64, (gap + r * (size + gap)) as i64);
     }

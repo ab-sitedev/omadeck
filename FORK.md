@@ -22,6 +22,14 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo
   `[key.source]` table updates its face over time. Only changed keys are repainted, each no
   more often than its `max_fps`.
   - `cpu` source: total CPU busy %, with a bar along the bottom edge.
+  - `command` source: a shell command whose output lines (JSON or plain text) set the key's
+    text, caption, glyph or icon, colours and progress bar. Long-running, or re-run every
+    `interval_ms`. Example: `examples/live/weather.sh`.
+  - `caption`: small text under the live value, so monitor keys stay identifiable.
+  - Each key's last face is remembered per page and shown at once when you come back (or
+    reconnect the deck); interval commands aren't re-run while their last result is fresh.
+  - Sources run only while a deck is connected, and only for the page it shows.
+  - The deck loop wakes when the next live key is due, so `max_fps` up to 15 is really reached.
 
 ## Where the fork touches upstream files
 
@@ -30,8 +38,10 @@ Keep this list current; it's what to look at when a rebase conflicts.
 | File | Change |
 |------|--------|
 | `crates/omadeck-core/src/lib.rs` | `pub mod live;` |
-| `crates/omadeck-core/src/render.rs` | `pressed` is `pub(crate)` |
-| `crates/omadeckd/src/main.rs` | `mod live; mod sched;`; a `Live` passed to the paint functions; `reconcile` on reload and page change; `pump` + `paint_due` each turn; a `pressed` set; live faces in `snapshot` |
+| `crates/omadeck-core/src/render.rs` | `pressed`, `icon`, `glyph`, `draw_line` and `solid` are `pub(crate)` (visibility only) |
+| `crates/omadeckd/src/main.rs` | `mod live; mod sched;`; a `Live` passed to the paint functions; `reconcile` on reload and page change; `set_active` on connect/disconnect; `pump` + `paint_due` each turn; the button read waits `live.wait(…)` instead of a fixed 100 ms; a `pressed` set; live faces in `snapshot` |
+| `crates/omadeckd/Cargo.toml`, `Cargo.lock` | `libc` (already in the lock; used to signal a command's process group) |
 
 Fork-only files: `FORK.md`, `CLAUDE.md`, `docs/design/live-keys.md`,
-`crates/omadeck-core/src/live.rs`, `crates/omadeckd/src/sched.rs`, `crates/omadeckd/src/live/`.
+`crates/omadeck-core/src/live.rs`, `crates/omadeckd/src/sched.rs`, `crates/omadeckd/src/live/`,
+`examples/live/`.

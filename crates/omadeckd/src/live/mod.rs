@@ -2,25 +2,28 @@
 //! the scheduler. See `docs/design/live-keys.md`.
 //!
 //! Sources run on their own threads and only send faces back; all painting stays on the deck
-//! loop's thread.
+//! loop's thread. Nothing runs while no deck is connected. Each key's last face is remembered
+//! per page, so coming back to a page (or reconnecting the deck) shows it at once.
 
+mod command;
 mod cpu;
 mod ticker;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use omadeck_core::Config;
 use omadeck_core::live::{LiveFace, LiveSource, SourceKind};
 
 use crate::sched::Scheduler;
 
-/// A face from a running source.
+/// A face from a running source, and when it was sampled.
 pub struct Msg {
     id: u64,
     index: u8,
     face: LiveFace,
+    at: Instant,
 }
 
 /// Where a source sends its faces.
@@ -33,20 +36,28 @@ pub struct Sink {
 impl Sink {
     /// False once nobody is listening, so the source should stop.
     pub fn send(&self, face: LiveFace) -> bool {
-        self.tx.send(Msg { id: self.id, index: self.index, face: face.rounded() }).is_ok()
+        self.tx.send(Msg { id: self.id, index: self.index, face: face.rounded(), at: Instant::now() }).is_ok()
     }
 }
 
 /// Keeps a source running; dropping it stops the source.
 pub type Handle = Box<dyn Send>;
 
-/// Starts a source, or says why it can't (logged by the caller).
-pub type Starter = Box<dyn FnMut(&LiveSource, Sink) -> Result<Handle, String>>;
+/// Starts a source, given when its key last reported (on an earlier visit to the page), or
+/// says why it can't (logged by the caller).
+pub type Starter = Box<dyn FnMut(&LiveSource, Sink, Option<Instant>) -> Result<Handle, String>>;
 
 struct Running {
     id: u64,
     source: LiveSource,
     _handle: Handle,
+}
+
+/// A key's last face, kept while its page isn't shown.
+struct Memo {
+    source: LiveSource,
+    face: LiveFace,
+    at: Instant,
 }
 
 pub struct Live {
@@ -56,21 +67,50 @@ pub struct Live {
     rx: mpsc::Receiver<Msg>,
     running: BTreeMap<u8, Running>,
     sched: Scheduler,
+    /// Whether a deck is connected; nothing runs while it isn't.
+    active: bool,
+    /// The page last reconciled.
+    page: Option<String>,
+    /// Last face of every live key, by page and key.
+    memory: HashMap<(Option<String>, u8), Memo>,
 }
 
 impl Live {
+    /// Inactive until [`Live::set_active`] says a deck is connected.
     pub fn new() -> Self {
         Self::with_starter(Box::new(start))
     }
 
     pub fn with_starter(start: Starter) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { start, next_id: 0, tx, rx, running: BTreeMap::new(), sched: Scheduler::default() }
+        Self {
+            start,
+            next_id: 0,
+            tx,
+            rx,
+            running: BTreeMap::new(),
+            sched: Scheduler::default(),
+            active: false,
+            page: None,
+            memory: HashMap::new(),
+        }
     }
 
-    /// Run exactly the sources of `page`'s keys. Sources that are the same as before keep
-    /// running; the rest are stopped or started.
+    /// A deck was connected (`true`) or went away: start or stop the page's sources.
+    pub fn set_active(&mut self, active: bool, cfg: &Config, page: Option<&str>) {
+        if self.active != active {
+            self.active = active;
+            if !active && !self.running.is_empty() {
+                log::info!("no deck; pausing live keys");
+            }
+        }
+        self.reconcile(cfg, page);
+    }
+
+    /// Run exactly the sources of `page`'s keys (none while inactive). Sources that are the
+    /// same as before keep running; the rest are stopped or started.
     pub fn reconcile(&mut self, cfg: &Config, page: Option<&str>) {
+        self.page = page.map(str::to_string);
         let mut wanted = BTreeMap::new();
         for k in cfg.page(page).into_iter().flat_map(|keys| keys.iter()) {
             match LiveSource::of(k) {
@@ -81,6 +121,13 @@ impl Live {
                 Some(Err(e)) => log::warn!("key {}: {e:#}; drawing it as configured", k.index),
             }
         }
+        // Forget faces of keys that are gone or whose source changed.
+        self.memory.retain(|(p, i), m| {
+            cfg.key(p.as_deref(), *i).and_then(LiveSource::of).and_then(Result::ok).as_ref() == Some(&m.source)
+        });
+        if !self.active {
+            wanted.clear();
+        }
         self.running.retain(|i, r| {
             let keep = wanted.get(i) == Some(&r.source);
             if !keep {
@@ -88,6 +135,8 @@ impl Live {
             }
             keep
         });
+        let running = &self.running;
+        self.sched.retain(|i| running.contains_key(&i));
         for (i, source) in wanted {
             if self.running.contains_key(&i) {
                 continue;
@@ -98,25 +147,28 @@ impl Live {
             }
             self.next_id += 1;
             let id = self.next_id;
-            match (self.start)(&source, Sink { tx: self.tx.clone(), id, index: i }) {
+            let memo = self.memory.get(&(self.page.clone(), i)).filter(|m| m.source == source);
+            match (self.start)(&source, Sink { tx: self.tx.clone(), id, index: i }, memo.map(|m| m.at)) {
                 Ok(handle) => {
                     log::info!("key {i}: live, {}", source.summary());
+                    if let Some(m) = memo {
+                        self.sched.offer(i, m.face.clone(), source.min_gap());
+                    }
                     self.running.insert(i, Running { id, source, _handle: handle });
                 }
                 Err(e) => log::warn!("key {i}: couldn't start its live source: {e}"),
             }
         }
-        let running = &self.running;
-        self.sched.retain(|i| running.contains_key(&i));
     }
 
     /// Take in the faces sources sent since the last call.
     pub fn pump(&mut self) {
         for m in self.rx.try_iter() {
             // A face from a source that has since been stopped or replaced is stale.
-            if let Some(r) = self.running.get(&m.index).filter(|r| r.id == m.id) {
-                self.sched.offer(m.index, m.face, r.source.min_gap());
-            }
+            let Some(r) = self.running.get(&m.index).filter(|r| r.id == m.id) else { continue };
+            self.sched.offer(m.index, m.face.clone(), r.source.min_gap());
+            let memo = Memo { source: r.source.clone(), face: m.face, at: m.at };
+            self.memory.insert((self.page.clone(), m.index), memo);
         }
     }
 
@@ -125,10 +177,15 @@ impl Live {
         self.sched.due(now)
     }
 
-    /// The face to draw key `i` with, and the glyph to use if the key has none.
-    pub fn face(&self, i: u8) -> Option<(&LiveFace, Option<&'static str>)> {
-        let glyph = self.running.get(&i)?.source.default_glyph();
-        self.sched.face(i).map(|f| (f, glyph))
+    /// How long the deck loop may wait for button presses before looking here again.
+    pub fn wait(&self, now: Instant, cap: Duration) -> Duration {
+        self.sched.wait(now, cap)
+    }
+
+    /// The face to draw key `i` with, and its source.
+    pub fn face(&self, i: u8) -> Option<(&LiveFace, &LiveSource)> {
+        let source = &self.running.get(&i)?.source;
+        self.sched.face(i).map(|f| (f, source))
     }
 
     /// Key `i` was just drawn with its current face.
@@ -137,18 +194,20 @@ impl Live {
     }
 }
 
-fn start(source: &LiveSource, sink: Sink) -> Result<Handle, String> {
+fn start(source: &LiveSource, sink: Sink, last: Option<Instant>) -> Result<Handle, String> {
     match &source.kind {
         SourceKind::Cpu { interval } => Ok(Box::new(cpu::start(*interval, sink)?)),
+        SourceKind::Command { command, interval } => Ok(Box::new(command::start(command, *interval, last, sink)?)),
         SourceKind::Unknown { kind } => Err(format!("unknown source “{kind}”")),
     }
 }
 
 /// One face for `source` right now, for `omadeckd snapshot`. May take a moment (CPU usage is
-/// measured over a short span).
-pub fn sample_once(source: &LiveSource) -> Option<LiveFace> {
+/// measured over a short span; a command gets a few seconds for its first line).
+pub fn sample_once(index: u8, source: &LiveSource) -> Option<LiveFace> {
     let face = match &source.kind {
         SourceKind::Cpu { .. } => cpu::sample_once()?,
+        SourceKind::Command { command, interval } => command::sample_once(index, command, *interval)?,
         SourceKind::Unknown { .. } => return None,
     };
     Some(face.rounded())
@@ -163,13 +222,21 @@ mod tests {
 
     /// A `Live` whose sources don't run: each start is recorded, and its sink kept so the test
     /// can send faces as that source.
-    type Started = Rc<RefCell<Vec<(u8, Sink)>>>;
+    /// Each start: the key, its sink, and when the key last reported.
+    type Started = Rc<RefCell<Vec<(u8, Sink, Option<Instant>)>>>;
 
+    /// Like `fake_offline`, with a deck connected.
     fn fake() -> (Live, Started) {
+        let (mut live, started) = fake_offline();
+        live.active = true;
+        (live, started)
+    }
+
+    fn fake_offline() -> (Live, Started) {
         let started = Rc::new(RefCell::new(Vec::new()));
         let log = started.clone();
-        let live = Live::with_starter(Box::new(move |_, sink: Sink| {
-            log.borrow_mut().push((sink.index, sink));
+        let live = Live::with_starter(Box::new(move |_, sink: Sink, last| {
+            log.borrow_mut().push((sink.index, sink, last));
             Ok(Box::new(()) as Handle)
         }));
         (live, started)
@@ -265,6 +332,98 @@ mod tests {
         live.pump();
         assert!(live.due(t0 + Duration::from_millis(400)).is_empty());
         assert_eq!(live.due(t0 + Duration::from_millis(500)), vec![3]);
-        assert_eq!(live.face(3).unwrap().1, Some("f4bc"));
+        assert_eq!(live.face(3).unwrap().1.default_glyph(), Some("f4bc"));
+    }
+
+    const STATS: &str = "[[key]]\nindex = 4\nlabel = \"Stats\"\n\
+                         [[page]]\nname = \"Stats\"\n[[page.key]]\nindex = 3\n\
+                         [page.key.source]\ntype = \"command\"\ncommand = \"weather\"\ninterval_ms = 600000\n";
+
+    fn face_on(live: &Live, i: u8) -> Option<LiveFace> {
+        live.face(i).map(|(f, _)| f.clone())
+    }
+
+    #[test]
+    fn nothing_runs_without_a_deck() {
+        let (mut live, started) = fake_offline();
+        let cfg = config(CPU_ON_3);
+        live.reconcile(&cfg, None);
+        assert!(started.borrow().is_empty());
+        live.set_active(true, &cfg, None);
+        assert_eq!(started.borrow().len(), 1);
+        live.set_active(false, &cfg, None);
+        assert!(live.running.is_empty());
+        // A page change or reload while the deck is away starts nothing either.
+        live.reconcile(&cfg, None);
+        assert!(live.running.is_empty());
+    }
+
+    #[test]
+    fn returning_to_a_page_shows_its_last_face_at_once() {
+        let (mut live, started) = fake();
+        let cfg = config(STATS);
+        live.reconcile(&cfg, Some("Stats"));
+        started.borrow()[0].1.send(text("23°"));
+        live.pump();
+        live.reconcile(&cfg, None);
+        assert_eq!(face_on(&live, 3), None);
+        live.reconcile(&cfg, Some("Stats"));
+        assert_eq!(face_on(&live, 3), Some(text("23°")), "the last face should be back before any new sample");
+        assert_eq!(live.due(Instant::now()), vec![3]);
+    }
+
+    #[test]
+    fn a_source_is_told_when_its_key_last_reported() {
+        let (mut live, started) = fake();
+        let cfg = config(STATS);
+        live.reconcile(&cfg, Some("Stats"));
+        let before = Instant::now();
+        started.borrow()[0].1.send(text("23°"));
+        live.pump();
+        live.reconcile(&cfg, None);
+        live.reconcile(&cfg, Some("Stats"));
+        let s = started.borrow();
+        assert_eq!(s[0].2, None, "the first visit has nothing to go on");
+        assert!(s[1].2.is_some_and(|t| t >= before), "the second start wasn't told about the first face");
+    }
+
+    #[test]
+    fn a_reconnected_deck_shows_the_last_faces_at_once() {
+        let (mut live, started) = fake();
+        let cfg = config(CPU_ON_3);
+        live.reconcile(&cfg, None);
+        started.borrow()[0].1.send(text("12%"));
+        live.pump();
+        live.set_active(false, &cfg, None);
+        live.set_active(true, &cfg, None);
+        assert_eq!(face_on(&live, 3), Some(text("12%")));
+    }
+
+    #[test]
+    fn the_last_face_is_forgotten_when_the_source_changes() {
+        let (mut live, started) = fake();
+        live.reconcile(&config(STATS), Some("Stats"));
+        started.borrow()[0].1.send(text("23°"));
+        live.pump();
+        live.reconcile(&config(STATS), None);
+        let changed = STATS.replace("command = \"weather\"", "command = \"weather Paris\"");
+        live.reconcile(&config(&changed), Some("Stats"));
+        assert_eq!(face_on(&live, 3), None);
+        assert_eq!(started.borrow()[1].2, None);
+    }
+
+    #[test]
+    fn a_key_on_another_page_does_not_get_this_pages_face() {
+        let src = format!(
+            "{CPU_ON_3}[[page]]\nname = \"B\"\n[[page.key]]\nindex = 3\n[page.key.source]\ntype = \"cpu\"\ninterval_ms = 500\n"
+        );
+        let (mut live, started) = fake();
+        let cfg = config(&src);
+        live.reconcile(&cfg, None);
+        started.borrow()[0].1.send(text("12%"));
+        live.pump();
+        live.reconcile(&cfg, Some("B"));
+        assert_eq!(face_on(&live, 3), None);
+        assert!(live.due(Instant::now()).is_empty());
     }
 }

@@ -8,10 +8,12 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use image::Rgba;
+use image::imageops;
 use serde::Deserialize;
 
 use crate::config::{KeyConfig, Style};
-use crate::render::{Renderer, RgbaImage};
+use crate::paths;
+use crate::render::{Renderer, RgbaImage, solid};
 use crate::theme::Rgb;
 
 /// Repaints per second when a source doesn't say.
@@ -27,12 +29,17 @@ pub struct LiveSource {
     pub kind: SourceKind,
     /// Cap on how often the key is repainted.
     pub max_fps: f32,
+    /// Small text under the live value, so the key stays identifiable ("CPU", "Austin").
+    pub caption: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SourceKind {
     /// Total CPU busy percentage.
     Cpu { interval: Duration },
+    /// A shell command that prints faces, one line each. With an interval it's run again every
+    /// `interval`; without one it keeps running and is restarted if it exits.
+    Command { command: String, interval: Option<Duration> },
     /// A source type this version doesn't know. The key is drawn as configured.
     Unknown { kind: String },
 }
@@ -56,11 +63,24 @@ impl LiveSource {
                 .ok_or_else(|| anyhow!("`max_fps` should be a number"))?
                 .clamp(MAX_FPS_LIMITS.0, MAX_FPS_LIMITS.1),
         };
+        let caption = match t.get("caption") {
+            None => None,
+            Some(v) => Some(v.as_str().ok_or_else(|| anyhow!("`caption` should be text"))?.to_string()),
+        };
         let kind = match kind {
-            "cpu" => SourceKind::Cpu { interval: interval(t, 1000)? },
+            "cpu" => SourceKind::Cpu { interval: interval(t)?.unwrap_or(Duration::from_secs(1)) },
+            "command" => {
+                let command = t
+                    .get("command")
+                    .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .ok_or_else(|| anyhow!("a command source needs a `command`"))?;
+                SourceKind::Command { command: command.to_string(), interval: interval(t)? }
+            }
             other => SourceKind::Unknown { kind: other.to_string() },
         };
-        Ok(Self { kind, max_fps })
+        Ok(Self { kind, max_fps, caption })
     }
 
     /// The shortest time between two repaints of the key.
@@ -68,17 +88,30 @@ impl LiveSource {
         Duration::from_secs_f32(1.0 / self.max_fps)
     }
 
+    /// How often the source samples, if it samples on a schedule.
+    pub fn interval(&self) -> Option<Duration> {
+        match &self.kind {
+            SourceKind::Cpu { interval } => Some(*interval),
+            SourceKind::Command { interval, .. } => *interval,
+            SourceKind::Unknown { .. } => None,
+        }
+    }
+
     /// The glyph drawn when the key has no icon or glyph of its own.
     pub fn default_glyph(&self) -> Option<&'static str> {
         match self.kind {
             SourceKind::Cpu { .. } => Some("f4bc"),
-            SourceKind::Unknown { .. } => None,
+            SourceKind::Command { .. } | SourceKind::Unknown { .. } => None,
         }
     }
 
     pub fn summary(&self) -> String {
         match &self.kind {
             SourceKind::Cpu { interval } => format!("CPU every {} ms", interval.as_millis()),
+            SourceKind::Command { command, interval: Some(i) } => {
+                format!("command `{command}` every {} ms", i.as_millis())
+            }
+            SourceKind::Command { command, interval: None } => format!("command `{command}` (keeps running)"),
             SourceKind::Unknown { kind } => format!("“{kind}” (not supported by this version)"),
         }
     }
@@ -88,13 +121,14 @@ fn number(v: &toml::Value) -> Option<f32> {
     v.as_float().map(|f| f as f32).or_else(|| v.as_integer().map(|i| i as f32))
 }
 
-fn interval(t: &toml::Table, default_ms: u64) -> Result<Duration> {
+/// `interval_ms`, if it's set.
+fn interval(t: &toml::Table) -> Result<Option<Duration>> {
     match t.get("interval_ms") {
-        None => Ok(Duration::from_millis(default_ms)),
+        None => Ok(None),
         Some(v) => {
-            v.as_integer().filter(|n| *n >= MIN_INTERVAL_MS).map(|n| Duration::from_millis(n as u64)).ok_or_else(|| {
-                anyhow!("`interval_ms` should be a whole number of milliseconds, at least {MIN_INTERVAL_MS}")
-            })
+            v.as_integer().filter(|n| *n >= MIN_INTERVAL_MS).map(|n| Some(Duration::from_millis(n as u64))).ok_or_else(
+                || anyhow!("`interval_ms` should be a whole number of milliseconds, at least {MIN_INTERVAL_MS}"),
+            )
         }
     }
 }
@@ -106,6 +140,8 @@ fn interval(t: &toml::Table, default_ms: u64) -> Result<Duration> {
 pub struct LiveFace {
     /// Replaces the label.
     pub text: Option<String>,
+    /// Small text under the value; overrides the source's `caption` (`""` hides it).
+    pub caption: Option<String>,
     pub glyph: Option<String>,
     pub icon: Option<String>,
     pub background: Option<String>,
@@ -117,11 +153,31 @@ pub struct LiveFace {
 }
 
 impl LiveFace {
+    /// One line of a command source's output: a JSON object, or anything else as plain text.
+    /// A blank line says nothing.
+    pub fn from_line(line: &str) -> Option<Self> {
+        let line = line.trim();
+        if line.is_empty() {
+            return None;
+        }
+        if line.starts_with('{')
+            && let Ok(face) = serde_json::from_str::<LiveFace>(line)
+        {
+            return Some(face);
+        }
+        Some(LiveFace { text: Some(line.to_string()), ..Default::default() })
+    }
+
     /// Round progress to 1 % (and drop a non-number), so a source's jitter doesn't count as a
     /// change worth repainting.
     pub fn rounded(mut self) -> Self {
         self.progress = self.progress.filter(|p| p.is_finite()).map(|p| (p.clamp(0.0, 1.0) * 100.0).round() / 100.0);
         self
+    }
+
+    /// The caption to draw: the face's own, else the source's. Blank means none.
+    pub fn caption<'a>(&'a self, source: &'a LiveSource) -> Option<&'a str> {
+        self.caption.as_deref().or(source.caption.as_deref()).map(str::trim).filter(|c| !c.is_empty())
     }
 
     /// The key as it should be drawn with this face on it.
@@ -150,19 +206,21 @@ impl LiveFace {
 }
 
 impl Renderer {
-    /// [`Renderer::render`], with a live face drawn over the key when there is one.
+    /// [`Renderer::render`], with a live face from `source` drawn over the key when there is one.
     pub fn render_live(
         &mut self,
         key: Option<&KeyConfig>,
-        face: Option<&LiveFace>,
-        default_glyph: Option<&str>,
+        live: Option<(&LiveFace, &LiveSource)>,
         style: &Style,
         size: u32,
         pressed: bool,
     ) -> RgbaImage {
-        let (Some(key), Some(face)) = (key, face) else { return self.render(key, style, size, pressed) };
-        let key = face.apply(key, default_glyph);
-        let mut img = self.render(Some(&key), style, size, false);
+        let (Some(key), Some((face, source))) = (key, live) else { return self.render(key, style, size, pressed) };
+        let key = face.apply(key, source.default_glyph());
+        let mut img = match face.caption(source) {
+            Some(caption) => self.render_captioned(&key, caption, style, size),
+            None => self.render(Some(&key), style, size, false),
+        };
         let bg = self.background(Some(&key), style);
         if let Some(p) = face.progress {
             let fg = self.label_color(Some(&key), style, bg);
@@ -174,6 +232,47 @@ impl Renderer {
             draw_progress(&mut img, p, bg.mix(fg, 0.18), fill);
         }
         if pressed { self.pressed(img, bg, size) } else { img }
+    }
+
+    /// Picture, value and a small caption under it. Without a picture the value is drawn large.
+    fn render_captioned(&mut self, key: &KeyConfig, caption: &str, style: &Style, size: u32) -> RgbaImage {
+        let s = size as f32;
+        let bg = self.background(Some(key), style);
+        let fg = self.label_color(Some(key), style, bg);
+        let mut img = solid(size, bg);
+        let value = if key.show_label { key.label.trim() } else { "" };
+        let box_px = (s * 0.46) as u32;
+        let picture = match (key.icon.as_deref(), key.glyph.as_deref().filter(|g| !g.trim().is_empty())) {
+            (Some(p), _) => self.icon(&paths::resolve(p), box_px),
+            (None, Some(g)) => {
+                let color = key.label_color.as_deref().and_then(Rgb::parse).unwrap_or(if style.follow_theme {
+                    self.theme.accent
+                } else {
+                    fg
+                });
+                self.glyph(g, (box_px as f32 * 0.86) as u32, color)
+            }
+            _ => None,
+        };
+        let caption_cy = match &picture {
+            Some(pic) => {
+                let x = (size - pic.width()) / 2;
+                let y = (s * 0.05 + (box_px as f32 - pic.height() as f32) / 2.0).max(0.0) as u32;
+                imageops::overlay(&mut img, pic, x as i64, y as i64);
+                if !value.is_empty() {
+                    self.draw_line(&mut img, value, s * 0.19, s * 0.65, fg, true);
+                }
+                s * 0.85
+            }
+            None => {
+                if !value.is_empty() {
+                    self.draw_line(&mut img, value, s * 0.30, s * 0.42, fg, false);
+                }
+                s * 0.78
+            }
+        };
+        self.draw_line(&mut img, caption, s * 0.13, caption_cy, fg.mix(bg, 0.35), false);
+        img
     }
 }
 
@@ -212,10 +311,16 @@ mod tests {
     #[test]
     fn a_cpu_source_parses_with_defaults() {
         let s = source("type = \"cpu\"").unwrap();
-        assert_eq!(s, LiveSource { kind: SourceKind::Cpu { interval: Duration::from_secs(1) }, max_fps: 4.0 });
+        assert_eq!(
+            s,
+            LiveSource { kind: SourceKind::Cpu { interval: Duration::from_secs(1) }, max_fps: 4.0, caption: None }
+        );
         assert_eq!(s.min_gap(), Duration::from_millis(250));
         let s = source("type = \"cpu\"\ninterval_ms = 500\nmax_fps = 2").unwrap();
-        assert_eq!(s, LiveSource { kind: SourceKind::Cpu { interval: Duration::from_millis(500) }, max_fps: 2.0 });
+        assert_eq!(
+            s,
+            LiveSource { kind: SourceKind::Cpu { interval: Duration::from_millis(500) }, max_fps: 2.0, caption: None }
+        );
     }
 
     #[test]
@@ -320,5 +425,83 @@ mod tests {
         assert_eq!(px(0, 68), red, "the bar is 4 px tall on a 72 px key");
         assert_eq!(px(0, 67), bg, "nothing above the bar is touched");
         assert_eq!(px(40, 10), bg);
+    }
+
+    #[test]
+    fn a_command_source_parses_with_and_without_an_interval() {
+        let s = source("type = \"command\"\ncommand = \" ~/bin/weather.sh \"").unwrap();
+        assert_eq!(s.kind, SourceKind::Command { command: "~/bin/weather.sh".into(), interval: None });
+        assert_eq!(s.interval(), None);
+        let s = source("type = \"command\"\ncommand = \"date\"\ninterval_ms = 60000").unwrap();
+        assert_eq!(s.kind, SourceKind::Command { command: "date".into(), interval: Some(Duration::from_secs(60)) });
+        assert!(s.summary().contains("every 60000 ms"), "{}", s.summary());
+    }
+
+    #[test]
+    fn a_command_source_without_a_command_is_an_error() {
+        for bad in ["", "command = \"  \"", "command = 3"] {
+            let e = source(&format!("type = \"command\"\n{bad}")).unwrap_err();
+            assert!(e.to_string().contains("`command`"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_caption_is_read_from_the_source() {
+        assert_eq!(source("type = \"cpu\"\ncaption = \"CPU\"").unwrap().caption.as_deref(), Some("CPU"));
+        assert!(source("type = \"cpu\"\ncaption = 1").is_err());
+    }
+
+    #[test]
+    fn the_face_caption_wins_and_a_blank_one_hides_it() {
+        let src = source("type = \"cpu\"\ncaption = \"CPU\"").unwrap();
+        let plain = LiveFace::default();
+        assert_eq!(plain.caption(&src), Some("CPU"));
+        let own = LiveFace { caption: Some("Core 3".into()), ..Default::default() };
+        assert_eq!(own.caption(&src), Some("Core 3"));
+        let blank = LiveFace { caption: Some(" ".into()), ..Default::default() };
+        assert_eq!(blank.caption(&src), None);
+        assert_eq!(plain.caption(&source("type = \"cpu\"").unwrap()), None);
+    }
+
+    #[test]
+    fn a_json_line_sets_only_the_fields_it_names() {
+        let f = LiveFace::from_line(r##"{"text": "23°", "progress": 0.5, "background": "#102030"}"##).unwrap();
+        assert_eq!(
+            f,
+            LiveFace {
+                text: Some("23°".into()),
+                progress: Some(0.5),
+                background: Some("#102030".into()),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_fields_and_nulls_in_a_line_are_ignored() {
+        let f = LiveFace::from_line(r#"{"text": "1", "glyph": null, "sparkline": [1, 2, 3]}"#).unwrap();
+        assert_eq!(f, LiveFace { text: Some("1".into()), ..Default::default() });
+    }
+
+    #[test]
+    fn an_empty_object_puts_the_configured_face_back() {
+        let f = LiveFace::from_line("{}").unwrap();
+        assert_eq!(f, LiveFace::default());
+        let key = key_with("type = \"command\"\ncommand = \"x\"");
+        assert_eq!(f.apply(&key, None), key);
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_json_object_is_shown_as_text() {
+        for line in ["12:45", "42", "\"quoted\"", "{\"text\": \"unfinished", "[1, 2]"] {
+            assert_eq!(LiveFace::from_line(line).unwrap().text.as_deref(), Some(line), "{line}");
+        }
+        assert_eq!(LiveFace::from_line("  padded \n").unwrap().text.as_deref(), Some("padded"));
+    }
+
+    #[test]
+    fn a_blank_line_says_nothing() {
+        assert_eq!(LiveFace::from_line(""), None);
+        assert_eq!(LiveFace::from_line("   \r"), None);
     }
 }

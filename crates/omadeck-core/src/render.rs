@@ -175,7 +175,7 @@ impl Renderer {
         out
     }
 
-    fn icon(&mut self, path: &Path, box_px: u32) -> Option<RgbaImage> {
+    pub(crate) fn icon(&mut self, path: &Path, box_px: u32) -> Option<RgbaImage> {
         let k = (path.to_path_buf(), box_px);
         if let Some((_, hit)) = self.icons.get(&k) {
             return hit.clone();
@@ -190,7 +190,7 @@ impl Renderer {
     }
 
     /// Rasterise a single (Nerd Font) symbol, scaled to fit a `box_px` square.
-    fn glyph(&mut self, text: &str, box_px: u32, color: Rgb) -> Option<RgbaImage> {
+    pub(crate) fn glyph(&mut self, text: &str, box_px: u32, color: Rgb) -> Option<RgbaImage> {
         let c = glyph_char(text)?;
         let fallback;
         let font = match self.font.as_ref() {
@@ -232,7 +232,7 @@ impl Renderer {
     }
 
     /// Draw one centred line with its baseline-centre at `cy`, shrinking/ellipsizing to fit.
-    fn draw_line(&self, img: &mut RgbaImage, text: &str, px: f32, cy: f32, color: Rgb, shadow: bool) {
+    pub(crate) fn draw_line(&self, img: &mut RgbaImage, text: &str, px: f32, cy: f32, color: Rgb, shadow: bool) {
         let Some(font) = &self.font else { return };
         let max_w = img.width() as f32 * 0.92;
         let min_px = img.width() as f32 * 0.11;
@@ -342,7 +342,7 @@ fn draw_text(
     }
 }
 
-fn solid(size: u32, c: Rgb) -> RgbaImage {
+pub(crate) fn solid(size: u32, c: Rgb) -> RgbaImage {
     RgbaImage::from_pixel(size, size, Rgba([c.0, c.1, c.2, 255]))
 }
 
