@@ -1,24 +1,34 @@
 //! Key art: what the fork draws beyond upstream's static key face. A live face in one of its
-//! display styles (`number`, `bar`, `spark`, `gauge`).
+//! display styles (`number`, `bar`, `spark`, `gauge`) with threshold colours, and animated GIF
+//! icons.
 //!
 //! Fork feature; see `docs/design/key-art.md`. Upstream's `Renderer` still does the fonts,
-//! glyphs, icons and theme; a key with nothing live on it is drawn by `Renderer::render`
-//! unchanged.
+//! glyphs, icons and theme; a key with nothing live or animated on it is drawn by
+//! `Renderer::render` unchanged.
 
 pub mod alert;
 pub mod draw;
+pub mod gif;
 pub mod history;
 
 pub use alert::Alerts;
 pub use history::History;
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
 use image::imageops;
 
 use crate::config::{KeyConfig, Style};
 use crate::live::{Display, LiveFace, LiveSource};
-use crate::paths;
+use crate::paths::{self, FileStamp};
 use crate::render::{Renderer, RgbaImage, solid};
 use crate::theme::Rgb;
+
+use gif::Frames;
 
 /// What a live key shows right now: its latest face, its source, and its history.
 #[derive(Debug, Clone, Copy)]
@@ -35,20 +45,55 @@ impl<'a> LiveView<'a> {
     }
 }
 
+/// When a drawn key's picture changes by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// Not until something else changes.
+    Still,
+    /// Its GIF moves on to the next frame after this long.
+    Frame(Duration),
+    /// Its GIF is being decoded; [`KeyArt::poll`] says when that's done.
+    Decoding,
+}
+
 /// Where a spark graph's 100 % line is, as a fraction of the key's height.
 const SPARK_TOP: f32 = 0.30;
 
-/// Draws keys with their live faces.
-#[derive(Debug, Default)]
+/// A GIF's decoded frames, by file and size.
+#[derive(Debug, Clone)]
+enum Gif {
+    Decoding,
+    Animated(Arc<Frames>),
+    /// One frame, or it couldn't be decoded (logged once): upstream draws its first frame.
+    Still,
+}
+
+type Decoded = ((PathBuf, u32), Result<Frames, String>);
+
+/// Draws keys with their live faces and animated pictures.
+#[derive(Debug)]
 pub struct KeyArt {
     /// The theme's warning and error colours.
     alerts: Alerts,
+    /// GIFs, with the stamp their file had when they were read.
+    gifs: HashMap<(PathBuf, u32), (Option<FileStamp>, Gif)>,
+    /// Decode GIFs on this thread (snapshots, tests) instead of a background one.
+    decode_here: bool,
+    decoded_tx: mpsc::Sender<Decoded>,
+    decoded_rx: mpsc::Receiver<Decoded>,
 }
 
-/// How a live key is laid out.
+impl Default for KeyArt {
+    fn default() -> Self {
+        let (decoded_tx, decoded_rx) = mpsc::channel();
+        Self { alerts: Alerts::default(), gifs: HashMap::new(), decode_here: false, decoded_tx, decoded_rx }
+    }
+}
+
+/// How a key is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Layout {
-    /// Upstream's key face with the value as its label (`number`/`bar` without a caption).
+    /// Upstream's key face (a live value as its label: `number`/`bar` without a caption).
     Plain,
     /// Picture, value, caption (`number`/`bar` with a caption).
     Captioned,
@@ -56,7 +101,7 @@ enum Layout {
     Gauge,
 }
 
-/// The colours a live key is drawn with.
+/// The colours a key is drawn with.
 #[derive(Debug, Clone, Copy)]
 struct Paint {
     bg: Rgb,
@@ -72,9 +117,15 @@ struct Paint {
 }
 
 impl KeyArt {
-    /// Uses the fallback threshold colours until [`KeyArt::load_theme`].
+    /// Uses the fallback threshold colours until [`KeyArt::load_theme`]; decodes GIFs in the
+    /// background.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Decodes GIFs as they're first drawn, on the caller's thread.
+    pub fn decoding_here() -> Self {
+        Self { decode_here: true, ..Self::default() }
     }
 
     /// Read the threshold colours from the current Omarchy theme.
@@ -86,7 +137,27 @@ impl KeyArt {
         self.alerts = alerts;
     }
 
-    /// `key` at `size`×`size`, with `live`'s face on it when there is one.
+    /// Forget GIFs whose files changed or went away (call after the config changes).
+    pub fn refresh(&mut self) {
+        self.gifs.retain(|(path, _), (stamp, _)| stamp.is_some() && FileStamp::of(path) == *stamp);
+    }
+
+    /// Take in GIFs decoded in the background. True if any finished, so keys waiting on one
+    /// ([`Next::Decoding`]) should be drawn again.
+    pub fn poll(&mut self) -> bool {
+        let mut any = false;
+        for (k, res) in self.decoded_rx.try_iter() {
+            // Gone if its file changed meanwhile; it's decoded again when it's next drawn.
+            if let Some((_, slot @ Gif::Decoding)) = self.gifs.get_mut(&k) {
+                *slot = settle(&k.0, res);
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// `key` at `size`×`size`, with `live`'s face on it when there is one, a GIF at its first
+    /// frame.
     pub fn render(
         &mut self,
         r: &mut Renderer,
@@ -96,35 +167,75 @@ impl KeyArt {
         size: u32,
         pressed: bool,
     ) -> RgbaImage {
-        let (Some(key), Some(v)) = (key, live) else { return r.render(key, style, size, pressed) };
-        let key = v.face.apply(key, v.source.default_glyph());
-        let look = &v.source.look;
-        let caption = v.face.caption(v.source);
-        let layout = match (look.display, caption) {
-            (Display::Spark, _) => Layout::Spark,
-            (Display::Gauge, _) => Layout::Gauge,
+        self.render_at(r, key, live, style, size, pressed, Duration::ZERO).0
+    }
+
+    /// [`KeyArt::render`], with an animated GIF at `clock` after it started, and when the
+    /// picture next changes by itself.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_at(
+        &mut self,
+        r: &mut Renderer,
+        key: Option<&KeyConfig>,
+        live: Option<LiveView<'_>>,
+        style: &Style,
+        size: u32,
+        pressed: bool,
+        clock: Duration,
+    ) -> (RgbaImage, Next) {
+        let Some(key) = key else { return (r.render(None, style, size, pressed), Next::Still) };
+        if live.is_none() && key.is_blank() {
+            return (r.render(Some(key), style, size, pressed), Next::Still);
+        }
+        let drawn: Cow<KeyConfig> = match live {
+            Some(v) => Cow::Owned(v.face.apply(key, v.source.default_glyph())),
+            None => Cow::Borrowed(key),
+        };
+        let caption = live.and_then(|v| v.face.caption(v.source));
+        let layout = match (live.map(|v| v.source.look.display), caption) {
+            (Some(Display::Spark), _) => Layout::Spark,
+            (Some(Display::Gauge), _) => Layout::Gauge,
             (_, Some(_)) => Layout::Captioned,
             (_, None) => Layout::Plain,
         };
-        let paint = self.paint(r, &key, v, style);
+
+        // An animated GIF shows the frame for `clock`.
+        let gif = match (picture_box(layout, &drawn, size), picture_of(&drawn)) {
+            (Some(box_px), Some(Picture::Icon(p))) if gif::is_gif(p) => self.gif(paths::resolve(p), box_px),
+            _ => Gif::Still,
+        };
+        let (frame, next) = match &gif {
+            Gif::Animated(f) => {
+                let (img, left) = f.at(clock);
+                (Some(img), left.map_or(Next::Still, Next::Frame))
+            }
+            Gif::Decoding => (None, Next::Decoding),
+            Gif::Still => (None, Next::Still),
+        };
+        let Some(v) = live else {
+            if frame.is_none() {
+                return (r.render(Some(key), style, size, pressed), next);
+            }
+            let paint = self.paint(r, &drawn, None, style);
+            let (mut img, has_picture) = base(r, &drawn, layout, None, &paint, size, frame);
+            plain_label(r, &mut img, &drawn, has_picture, paint.value);
+            return (if pressed { r.pressed(img, paint.bg, size) } else { img }, next);
+        };
+
+        let look = &v.source.look;
+        let paint = self.paint(r, &drawn, Some(v), style);
         let level_color = |p: f32| self.level_color(p, v.source, paint.normal, style);
-        let (mut img, has_picture) = base(r, &key, layout, caption, &paint, size);
+        let (mut img, has_picture) = base(r, &drawn, layout, caption, &paint, size, frame);
         let s = size as f32;
         match layout {
-            Layout::Plain | Layout::Captioned => {
-                let value = if key.show_label { key.label.trim() } else { "" };
-                match (layout, has_picture) {
-                    _ if value.is_empty() => {}
-                    // As upstream draws a label: one line under the picture, or a block.
-                    (Layout::Plain, true) => r.draw_line(&mut img, value, s * 0.17, s * 0.86, paint.value, true),
-                    (Layout::Plain, false) => r.draw_block(&mut img, value, paint.value),
-                    (_, true) => r.draw_line(&mut img, value, s * 0.19, s * 0.65, paint.value, true),
-                    (_, false) => r.draw_line(&mut img, value, s * 0.30, s * 0.42, paint.value, false),
-                }
-                if look.display == Display::Bar
-                    && let Some(p) = v.face.progress
-                {
-                    draw::bar(&mut img, p, paint.track, level_color(p));
+            Layout::Plain => plain_label(r, &mut img, &drawn, has_picture, paint.value),
+            Layout::Captioned => {
+                let value = if drawn.show_label { drawn.label.trim() } else { "" };
+                if !value.is_empty() {
+                    match has_picture {
+                        true => r.draw_line(&mut img, value, s * 0.19, s * 0.65, paint.value, true),
+                        false => r.draw_line(&mut img, value, s * 0.30, s * 0.42, paint.value, false),
+                    }
                 }
             }
             Layout::Spark => {
@@ -146,18 +257,49 @@ impl KeyArt {
                 r.draw_line(&mut img, spark_value(v), s * 0.22, cy, paint.value, false);
             }
         }
-        if pressed { r.pressed(img, paint.bg, size) } else { img }
+        if matches!(layout, Layout::Plain | Layout::Captioned)
+            && look.display == Display::Bar
+            && let Some(p) = v.face.progress
+        {
+            draw::bar(&mut img, p, paint.track, level_color(p));
+        }
+        (if pressed { r.pressed(img, paint.bg, size) } else { img }, next)
     }
 
-    fn paint(&self, r: &Renderer, key: &KeyConfig, v: LiveView<'_>, style: &Style) -> Paint {
+    /// The GIF at `path` fitted to `box_px`, decoding it (once) if it hasn't been.
+    fn gif(&mut self, path: PathBuf, box_px: u32) -> Gif {
+        let k = (path, box_px);
+        if let Some((_, g)) = self.gifs.get(&k) {
+            return g.clone();
+        }
+        let stamp = FileStamp::of(&k.0);
+        let g = if self.decode_here {
+            let res = gif::decode(&k.0, box_px);
+            settle(&k.0, res)
+        } else {
+            let (tx, job) = (self.decoded_tx.clone(), k.clone());
+            let spawned = std::thread::Builder::new().name("gif-decode".into()).spawn(move || {
+                let res = gif::decode(&job.0, job.1);
+                let _ = tx.send((job, res));
+            });
+            match spawned {
+                Ok(_) => Gif::Decoding,
+                Err(e) => settle(&k.0, Err(format!("couldn't start decoding: {e}"))),
+            }
+        };
+        self.gifs.insert(k, (stamp, g.clone()));
+        g
+    }
+
+    fn paint(&self, r: &Renderer, key: &KeyConfig, v: Option<LiveView<'_>>, style: &Style) -> Paint {
         let bg = r.background(Some(key), style);
         let fg = r.label_color(Some(key), style, bg);
         let themed = |own: Option<&str>| {
             own.and_then(Rgb::parse).unwrap_or(if style.follow_theme { r.theme.accent } else { fg })
         };
-        let normal = themed(v.face.progress_color.as_deref());
-        let value = match v.face.progress {
-            Some(p) if v.source.look.tint_value => self.level_color(p, v.source, fg, style),
+        let normal = themed(v.and_then(|v| v.face.progress_color.as_deref()));
+        let value = match v.and_then(|v| Some((v, v.face.progress?))) {
+            Some((v, p)) if v.source.look.tint_value => self.level_color(p, v.source, fg, style),
             _ => fg,
         };
         Paint { bg, fg, track: bg.mix(fg, 0.18), normal, value, picture: themed(key.label_color.as_deref()) }
@@ -168,6 +310,30 @@ impl KeyArt {
     fn level_color(&self, p: f32, source: &LiveSource, normal: Rgb, style: &Style) -> Rgb {
         let level = alert::level(p, source.look.warn, source.look.crit);
         if style.follow_theme { self.alerts.color(level, normal) } else { Alerts::default().color(level, normal) }
+    }
+}
+
+/// A key's own `max_fps` (at the top of the key, not in `[key.source]`): the cap on its
+/// animation frames, if it sets one.
+pub fn key_max_fps(key: &KeyConfig) -> Result<Option<f32>, String> {
+    let Some(v) = key.extra.get("max_fps") else { return Ok(None) };
+    v.as_float()
+        .map(|f| f as f32)
+        .or_else(|| v.as_integer().map(|i| i as f32))
+        .filter(|n| n.is_finite())
+        .map(Some)
+        .ok_or_else(|| "`max_fps` should be a number of frames per second, like 10".into())
+}
+
+/// What a decode came to; a failure is logged here, once per file (it stays cached).
+fn settle(path: &std::path::Path, res: Result<Frames, String>) -> Gif {
+    match res {
+        Ok(f) if f.animated() => Gif::Animated(Arc::new(f)),
+        Ok(_) => Gif::Still,
+        Err(e) => {
+            log::warn!("{}: {e}; showing its first frame", path.display());
+            Gif::Still
+        }
     }
 }
 
@@ -191,6 +357,17 @@ enum Picture<'a> {
     Glyph(&'a str),
 }
 
+/// The square a layout fits the key's picture in; `None` for layouts without one.
+fn picture_box(layout: Layout, key: &KeyConfig, size: u32) -> Option<u32> {
+    let s = size as f32;
+    match layout {
+        Layout::Plain if key.show_label && !key.label.trim().is_empty() => Some((s * 0.62) as u32),
+        Layout::Plain => Some((s * 0.80) as u32),
+        Layout::Captioned => Some((s * 0.46) as u32),
+        Layout::Spark | Layout::Gauge => None,
+    }
+}
+
 impl Renderer {
     /// The key's icon or glyph fitted to `box_px`, if it has one that loads.
     fn picture(&mut self, key: &KeyConfig, color: Rgb, box_px: u32) -> Option<RgbaImage> {
@@ -201,8 +378,20 @@ impl Renderer {
     }
 }
 
-/// The parts of a live key that don't move: background, picture, caption, a gauge's track.
-/// Also whether a picture was drawn, which decides where the value goes.
+/// The label as upstream draws it: one line under the picture, or a wrapped block without one.
+fn plain_label(r: &mut Renderer, img: &mut RgbaImage, key: &KeyConfig, has_picture: bool, color: Rgb) {
+    let label = if key.show_label { key.label.trim() } else { "" };
+    let s = img.width() as f32;
+    match has_picture {
+        _ if label.is_empty() => {}
+        true => r.draw_line(img, label, s * 0.17, s * 0.86, color, true),
+        false => r.draw_block(img, label, color),
+    }
+}
+
+/// The parts of a key that don't move: background, picture (or `frame`, a GIF's current one),
+/// caption, a gauge's track. Also whether a picture was drawn, which decides where the value
+/// goes.
 fn base(
     r: &mut Renderer,
     key: &KeyConfig,
@@ -210,35 +399,41 @@ fn base(
     caption: Option<&str>,
     paint: &Paint,
     size: u32,
+    frame: Option<&RgbaImage>,
 ) -> (RgbaImage, bool) {
     let s = size as f32;
-    let mut img = solid(size, paint.bg);
+    // A live key with nothing on it (an empty face) is dimmed like upstream's blank key.
+    let fill = if layout == Layout::Plain && key.is_blank() { paint.bg.mix(Rgb(0, 0, 0), 0.55) } else { paint.bg };
+    let mut img = solid(size, fill);
     let dim = paint.fg.mix(paint.bg, 0.35);
+    let picture = |r: &mut Renderer, box_px| match frame {
+        Some(f) => Some(Cow::Borrowed(f)),
+        None => r.picture(key, paint.picture, box_px).map(Cow::Owned),
+    };
     let mut has_picture = false;
     match layout {
         Layout::Plain => {
             // Upstream's `render_face`, with the label left for later.
-            let label = key.label.trim();
-            let want_label = key.show_label && !label.is_empty();
-            let box_px = if want_label { (s * 0.62) as u32 } else { (s * 0.80) as u32 };
-            if let Some(pic) = r.picture(key, paint.picture, box_px) {
+            let want_label = key.show_label && !key.label.trim().is_empty();
+            let box_px = picture_box(layout, key, size).unwrap_or(0);
+            if let Some(pic) = picture(r, box_px) {
                 let x = (size - pic.width()) / 2;
                 let y = if want_label {
                     ((s * 0.70 - pic.height() as f32) / 2.0 + s * 0.04).max(0.0) as u32
                 } else {
                     (size - pic.height()) / 2
                 };
-                imageops::overlay(&mut img, &pic, x as i64, y as i64);
+                imageops::overlay(&mut img, &*pic, x as i64, y as i64);
                 has_picture = true;
             }
         }
         Layout::Captioned => {
-            let box_px = (s * 0.46) as u32;
-            let caption_cy = match r.picture(key, paint.picture, box_px) {
+            let box_px = picture_box(layout, key, size).unwrap_or(0);
+            let caption_cy = match picture(r, box_px) {
                 Some(pic) => {
                     let x = (size - pic.width()) / 2;
                     let y = (s * 0.05 + (box_px as f32 - pic.height() as f32) / 2.0).max(0.0) as u32;
-                    imageops::overlay(&mut img, &pic, x as i64, y as i64);
+                    imageops::overlay(&mut img, &*pic, x as i64, y as i64);
                     has_picture = true;
                     s * 0.85
                 }
@@ -457,7 +652,7 @@ mod tests {
             let k = key(src);
             let s = source_of(&k);
             let f = face("x", Some(p));
-            art.paint(&r, &f.apply(&k, None), LiveView::new(&f, &s), &themed()).value
+            art.paint(&r, &f.apply(&k, None), Some(LiveView::new(&f, &s)), &themed()).value
         };
         let fg = r.label_color(Some(&key("type = \"cpu\"")), &themed(), BG);
         assert_eq!(paint_of(&format!("type = \"cpu\"\n{LIMITS}"), 0.95), fg, "only the graph by default");
@@ -492,5 +687,129 @@ mod tests {
             assert!(ours == upstream, "{extra:?} {text:?}");
         }
         let _ = std::fs::remove_file(&icon);
+    }
+
+    fn gif_key(path: &std::path::Path, label: &str) -> KeyConfig {
+        let src = format!("[[key]]\nindex = 0\nlabel = \"{label}\"\nicon = \"{}\"\n", path.display());
+        Config::parse(&src).unwrap().keys.get(0).unwrap().clone()
+    }
+
+    /// The colour in the middle of the picture area of a labelled plain key.
+    fn picture_px(img: &RgbaImage) -> Rgb {
+        px(img, 36, 28)
+    }
+
+    use image::codecs::gif::Repeat;
+
+    const R: [u8; 3] = [255, 0, 0];
+    const G: [u8; 3] = [0, 255, 0];
+
+    #[test]
+    fn a_gif_icon_plays_its_frames_by_the_clock() {
+        let path = gif::tests::gif("art-play", 32, &[(R, 100), (G, 200)], Repeat::Infinite);
+        let k = gif_key(&path, "Cat");
+        let mut art = KeyArt::decoding_here();
+        let mut r = Renderer::bare();
+        let style = Style::default();
+        let at = |art: &mut KeyArt, r: &mut Renderer, ms| {
+            let (img, next) = art.render_at(r, Some(&k), None, &style, 72, false, Duration::from_millis(ms));
+            (picture_px(&img), next)
+        };
+        assert_eq!(at(&mut art, &mut r, 0), (Rgb(255, 0, 0), Next::Frame(Duration::from_millis(100))));
+        assert_eq!(at(&mut art, &mut r, 150), (Rgb(0, 255, 0), Next::Frame(Duration::from_millis(150))));
+        assert_eq!(at(&mut art, &mut r, 300).0, Rgb(255, 0, 0), "and round again");
+        let first = art.render_at(&mut r, Some(&k), None, &style, 72, false, Duration::ZERO).0;
+        assert!(first == r.render(Some(&k), &style, 72, false), "the first frame is exactly upstream's still key");
+        let pressed = art.render_at(&mut r, Some(&k), None, &style, 72, true, Duration::from_millis(150)).0;
+        assert_eq!(px(&pressed, 0, 0), r.theme.accent, "a held GIF key keeps the ring");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_gif_is_decoded_in_the_background_and_shown_still_meanwhile() {
+        let path = gif::tests::gif("art-bg", 32, &[(R, 100), (G, 100)], Repeat::Infinite);
+        let k = gif_key(&path, "Cat");
+        let mut art = KeyArt::new();
+        let mut r = Renderer::bare();
+        let style = Style::default();
+        let (img, next) = art.render_at(&mut r, Some(&k), None, &style, 72, false, Duration::from_millis(150));
+        assert_eq!(next, Next::Decoding);
+        assert!(img == r.render(Some(&k), &style, 72, false), "upstream's first frame while it decodes");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !art.poll() {
+            assert!(std::time::Instant::now() < deadline, "the decode never finished");
+            std::thread::yield_now();
+        }
+        let (img, next) = art.render_at(&mut r, Some(&k), None, &style, 72, false, Duration::from_millis(150));
+        assert_eq!((picture_px(&img), next), (Rgb(0, 255, 0), Next::Frame(Duration::from_millis(50))));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_still_or_broken_gif_is_drawn_by_upstream_and_never_changes() {
+        let one = gif::tests::gif("art-one", 16, &[(R, 100)], Repeat::Infinite);
+        let broken = std::env::temp_dir().join(format!("omadeck-test-{}-art-broken.gif", std::process::id()));
+        std::fs::write(&broken, b"GIF89a not really").unwrap();
+        let mut art = KeyArt::decoding_here();
+        let mut r = Renderer::bare();
+        for path in [&one, &broken] {
+            let k = gif_key(path, "x");
+            let (img, next) =
+                art.render_at(&mut r, Some(&k), None, &Style::default(), 72, false, Duration::from_secs(1));
+            assert_eq!(next, Next::Still, "{}", path.display());
+            assert!(img == r.render(Some(&k), &Style::default(), 72, false));
+        }
+        assert_eq!(art.gifs.len(), 2, "each was read once and remembered");
+        let _ = (std::fs::remove_file(&one), std::fs::remove_file(&broken));
+    }
+
+    #[test]
+    fn a_changed_gif_file_is_decoded_again() {
+        let path = gif::tests::gif("art-change", 16, &[(R, 100), (G, 100)], Repeat::Infinite);
+        let k = gif_key(&path, "x");
+        let mut art = KeyArt::decoding_here();
+        let mut r = Renderer::bare();
+        let style = Style::default();
+        art.render_at(&mut r, Some(&k), None, &style, 72, false, Duration::ZERO);
+        art.refresh();
+        assert_eq!(art.gifs.len(), 1, "an unchanged file stays decoded");
+        // Same name, new content, different size: the stamp changes.
+        let again = gif::tests::gif("art-change", 20, &[(G, 100), (R, 100)], Repeat::Infinite);
+        assert_eq!(again, path);
+        art.refresh();
+        assert!(art.gifs.is_empty(), "a changed file is dropped");
+        let (img, _) = art.render_at(&mut r, Some(&k), None, &style, 72, false, Duration::ZERO);
+        assert_eq!(picture_px(&img), Rgb(0, 255, 0), "and the new frames are drawn");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_live_keys_gif_icon_animates_too_but_not_under_a_graph() {
+        let path = gif::tests::gif("art-live", 32, &[(R, 100), (G, 100)], Repeat::Infinite);
+        let mut art = KeyArt::decoding_here();
+        let mut r = Renderer::bare();
+        for (display, animates) in [("bar", true), ("number", true), ("spark", false), ("gauge", false)] {
+            let src = format!(
+                "[[key]]\nindex = 0\nlabel = \"x\"\nicon = \"{}\"\n[key.source]\ntype = \"cpu\"\ncaption = \"CPU\"\ndisplay = \"{display}\"\n",
+                path.display()
+            );
+            let k = Config::parse(&src).unwrap().keys.get(0).unwrap().clone();
+            let s = source_of(&k);
+            let f = face("5%", Some(0.05));
+            let (img, next) = art.render_at(
+                &mut r,
+                Some(&k),
+                Some(LiveView::new(&f, &s)),
+                &Style::default(),
+                72,
+                false,
+                Duration::from_millis(150),
+            );
+            assert_eq!(matches!(next, Next::Frame(_)), animates, "{display}");
+            if animates {
+                assert_eq!(px(&img, 36, 20), Rgb(0, 255, 0), "{display}: the second frame, above the value");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

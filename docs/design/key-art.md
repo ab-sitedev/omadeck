@@ -1,8 +1,8 @@
 # Key art: display styles, thresholds, animated GIFs
 
 **Status:** fork feature (ab-sitedev/omadeck), not in upstream · builds on
-[live keys](live-keys.md) · **Done:** frame budget, display styles, thresholds · **Next:**
-GIF animation, render caching
+[live keys](live-keys.md) · **Done:** frame budget, display styles, thresholds, GIF animation ·
+**Next:** render caching
 
 ## Why
 
@@ -208,7 +208,7 @@ one sample per pixel column.
 - `shot.rs` (new): draws a page to a PNG from the daemon's own state, for `snapshot`.
 - `ipc.rs` hook: one `Command::Snapshot { path, page }`. An older daemon ignores it (unknown
   commands are skipped), and the client falls back after 2 s.
-- `main.rs` hooks: `set_key_size` on connect, the art refresh on reload, the `Snapshot` command,
+- `main.rs` hooks: `set_deck` on connect (also skips live keys past the deck's last key), the art refresh on reload, the `Snapshot` command,
   and `snapshot` asking the daemon first.
 
 ## Tests
@@ -229,6 +229,12 @@ one sample per pixel column.
 | core `art/alert`: `levels_start_at_the_threshold`, `either_threshold_may_be_left_out`, `the_themes_yellow_and_red_are_the_warning_and_error_colours`, `a_theme_without_them_falls_back`, `a_warning_colour_like_the_accent_is_swapped_for_orange` | 7 |
 | core `art`: `a_bar_past_warn_or_crit_takes_the_alert_colour`, `a_gauge_past_crit_is_filled_in_the_error_colour`, `spark_columns_past_a_threshold_take_its_colour`, `threshold_colours_win_over_a_commands_progress_color`, `tint_value_colours_the_value_as_well`, `without_follow_theme_the_fallback_colours_are_used` | 7 |
 | core `art`: `a_live_key_without_a_caption_is_laid_out_as_upstream_lays_out_a_label`; core `art/draw`: `a_gauge_filled_over_its_empty_track_is_the_same_gauge` | 3, 10 |
+| core `art/gif`: `frames_play_for_their_own_delays_and_loop`, `a_delay_of_ten_ms_or_less_means_a_tenth_of_a_second`, `a_gif_that_loops_n_times_stops_on_its_last_frame`, `frames_are_fitted_like_a_still_icon`, `a_single_frame_gif_is_not_animated`, `too_many_frames_or_a_missing_file_is_an_error` | 8, 9 |
+| core `art`: `a_gif_icon_plays_its_frames_by_the_clock`, `a_gif_is_decoded_in_the_background_and_shown_still_meanwhile`, `a_still_or_broken_gif_is_drawn_by_upstream_and_never_changes`, `a_changed_gif_file_is_decoded_again`, `a_live_keys_gif_icon_animates_too_but_not_under_a_graph` | 8, 9 |
+| `anim`: `a_frame_is_due_when_its_delay_is_up`, `frames_faster_than_max_fps_wait_for_the_cap`, `the_clock_runs_from_the_first_animated_draw_and_restarts_with_the_page`, `a_still_picture_stops_animating`, `a_key_waiting_for_its_gif_is_drawn_once_it_is_decoded` | 8 |
+| `anim`: `the_budget_allows_a_burst_then_its_rate`, `over_a_second_background_writes_stay_within_the_rate`, `presses_and_page_changes_use_up_the_budget_without_waiting_for_it` | 1 |
+| `live`: `live_faces_and_animation_frames_share_the_write_budget`, `due_keys_go_least_recently_painted_first`, `a_press_or_page_change_is_never_held_back_but_animation_yields_to_it`, `a_new_page_restarts_animation_and_stops_the_old_pages` | 1, 2, 8 |
+| `live`: `a_live_key_past_the_decks_last_key_is_not_started` | bug fix (the loop spun for a live key past the deck's last key) |
 | `shot`: `the_running_daemon_draws_the_page_it_shows`, `a_daemon_showing_another_page_or_without_a_deck_is_not_asked`, `without_a_daemon_or_an_answer_the_snapshot_is_drawn_here`, `a_snapshot_lays_the_keys_out_like_the_deck` | 11 |
 
 ## Manual checks

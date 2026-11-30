@@ -16,11 +16,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use omadeck_core::art::{History, KeyArt, LiveView};
+use omadeck_core::art::{self, History, KeyArt, LiveView};
 use omadeck_core::live::{Display, LiveFace, LiveSource, SourceKind};
 use omadeck_core::render::RgbaImage;
 use omadeck_core::{Config, KeyConfig, Renderer, Style};
 
+use crate::anim::{self, Anim, Budget};
 use crate::sched::Scheduler;
 
 /// A face from a running source, and when it was sampled.
@@ -87,6 +88,16 @@ pub struct Live {
     read_theme: bool,
     /// The deck's key width in pixels: one history column each.
     key_px: u32,
+    /// The deck's number of keys; keys past it aren't live.
+    key_count: u8,
+    /// Animated pictures on the page being shown.
+    anim: Anim,
+    /// Background writes (live faces and frames) the deck can take now.
+    budget: Budget,
+    /// Background writes [`Live::due`] granted that haven't been drawn yet.
+    granted: usize,
+    /// When each key was last drawn, so due keys go least recently drawn first.
+    last_painted: HashMap<u8, Instant>,
 }
 
 impl Live {
@@ -113,11 +124,19 @@ impl Live {
             art: KeyArt::new(),
             read_theme: false,
             key_px: DEFAULT_KEY_PX,
+            key_count: u8::MAX,
+            anim: Anim::default(),
+            budget: Budget::default(),
+            granted: 0,
+            last_painted: HashMap::new(),
         }
     }
 
-    /// The deck's key size, which is how many samples a history graph holds.
-    pub fn set_key_size(&mut self, px: u32) {
+    /// The deck's layout: how many keys it has (keys past that aren't live) and their size,
+    /// which is how many samples a history graph holds.
+    pub fn set_deck(&mut self, info: &omadeck_core::DeckInfo) {
+        self.key_count = info.key_count();
+        let px = info.key_size;
         if px != self.key_px {
             self.key_px = px;
             for m in self.memory.values_mut() {
@@ -130,6 +149,7 @@ impl Live {
     pub fn set_active(&mut self, active: bool, cfg: &Config, page: Option<&str>) {
         if self.active != active {
             self.active = active;
+            self.anim.reset();
             if !active && !self.running.is_empty() {
                 log::info!("no deck; pausing live keys");
             }
@@ -141,13 +161,25 @@ impl Live {
     /// thing as before keep running, even if they're drawn differently now; the rest are
     /// stopped or started.
     pub fn reconcile(&mut self, cfg: &Config, page: Option<&str>) {
+        if self.page.as_deref() != page {
+            // Animations start over on the new page; the old page's stop.
+            self.anim.reset();
+            self.last_painted.clear();
+        }
         self.page = page.map(str::to_string);
-        // Called on every reload, which is also how a theme change arrives.
+        // Called on every reload, which is also how a theme change or a new GIF arrives.
         if self.read_theme {
             self.art.load_theme();
         }
+        self.art.refresh();
         let mut wanted = BTreeMap::new();
         for k in cfg.page(page).into_iter().flat_map(|keys| keys.iter()) {
+            if let Err(e) = art::key_max_fps(k) {
+                log::warn!("key {}: {e}; animating at up to {} fps", k.index, anim::MAX_ANIM_FPS);
+            }
+            if k.index >= self.key_count {
+                continue;
+            }
             match LiveSource::of(k) {
                 None => {}
                 Some(Ok(s)) => {
@@ -205,8 +237,11 @@ impl Live {
         }
     }
 
-    /// Take in the faces sources sent since the last call.
+    /// Take in the faces sources sent since the last call, and GIFs decoded since.
     pub fn pump(&mut self) {
+        if self.art.poll() {
+            self.anim.decoded(Instant::now());
+        }
         for m in self.rx.try_iter() {
             // A face from a source that has since been stopped or replaced is stale.
             let Some(r) = self.running.get(&m.index).filter(|r| r.id == m.id) else { continue };
@@ -227,14 +262,27 @@ impl Live {
         }
     }
 
-    /// Keys to repaint now.
-    pub fn due(&self, now: Instant) -> Vec<u8> {
-        self.sched.due(now)
+    /// Keys to repaint now: changed live faces and due animation frames, least recently drawn
+    /// first, as many as the write budget allows (the rest stay due).
+    pub fn due(&mut self, now: Instant) -> Vec<u8> {
+        let mut keys = self.sched.due(now);
+        for i in self.anim.due(now) {
+            if !keys.contains(&i) {
+                keys.push(i);
+            }
+        }
+        keys.sort_by_key(|i| (self.last_painted.get(i).copied(), *i));
+        let n = self.budget.take(now, keys.len());
+        keys.truncate(n);
+        self.granted = n;
+        keys
     }
 
     /// How long the deck loop may wait for button presses before looking here again.
     pub fn wait(&self, now: Instant, cap: Duration) -> Duration {
-        self.sched.wait(now, cap)
+        let w = self.sched.wait(now, cap).min(self.anim.wait(now, cap));
+        // Something is due: as soon as the budget allows.
+        if w.is_zero() { self.budget.wait(now).min(cap) } else { w }
     }
 
     /// The face to draw key `i` with, and its source.
@@ -260,16 +308,29 @@ impl Live {
         i: u8,
         pressed: bool,
     ) -> RgbaImage {
+        let now = Instant::now();
         let live = view(&self.running, &self.sched, &self.memory, &self.page, i);
-        let img = self.art.render(r, key, live, style, size, pressed);
-        self.painted(i, Instant::now());
+        let clock = self.anim.clock(i, now);
+        let (img, next) = self.art.render_at(r, key, live, style, size, pressed, clock);
+        self.painted(i, now);
+        self.last_painted.insert(i, now);
+        // Granted writes were taken from the budget already; the rest (presses, page changes)
+        // aren't held back, but they use it up.
+        if self.granted > 0 {
+            self.granted -= 1;
+        } else {
+            self.budget.spend(now);
+        }
+        let gap = anim::frame_gap(key.and_then(|k| art::key_max_fps(k).ok().flatten()));
+        self.anim.drawn(i, now, next, gap);
         img
     }
 
     /// Draw key `i` as it is now, without counting it as painted (for a snapshot).
     pub fn draw(&mut self, r: &mut Renderer, key: Option<&KeyConfig>, style: &Style, size: u32, i: u8) -> RgbaImage {
         let live = view(&self.running, &self.sched, &self.memory, &self.page, i);
-        self.art.render(r, key, live, style, size, false)
+        let clock = self.anim.clock(i, Instant::now());
+        self.art.render_at(r, key, live, style, size, false, clock).0
     }
 
     /// Key `i` was just drawn with its current face.
@@ -633,7 +694,7 @@ mod tests {
     #[test]
     fn the_history_holds_one_sample_per_pixel_of_the_decks_keys() {
         let (mut live, started) = fake();
-        live.set_key_size(4);
+        live.set_deck(&omadeck_core::DeckInfo { key_size: 4, ..omadeck_core::DeckInfo::fallback() });
         live.reconcile(&config(CPU_ON_3), None);
         let t0 = Instant::now();
         for n in 0..6 {
@@ -642,5 +703,81 @@ mod tests {
         live.pump();
         assert_eq!(history_of(&live, 3), vec![Some(0.2), Some(0.3), Some(0.4), Some(0.5)]);
         assert_eq!(live.view(3).unwrap().history.unwrap().cap(), 4);
+    }
+
+    /// Five CPU keys (0–4), each with a face waiting to be painted.
+    fn five_live_keys() -> (Live, Started) {
+        let src: String = (0..5).map(|i| format!("[[key]]\nindex = {i}\n[key.source]\ntype = \"cpu\"\n")).collect();
+        let (mut live, started) = fake();
+        live.reconcile(&config(&src), None);
+        for (n, (_, sink, _)) in started.borrow().iter().enumerate() {
+            sink.send(text(&format!("{n}%")));
+        }
+        live.pump();
+        (live, started)
+    }
+
+    #[test]
+    fn live_faces_and_animation_frames_share_the_write_budget() {
+        let (mut live, _started) = five_live_keys();
+        let t0 = Instant::now();
+        live.anim.drawn(9, t0, omadeck_core::art::Next::Frame(Duration::ZERO), Duration::ZERO);
+        let first = live.due(t0);
+        assert_eq!(first.len(), anim::WRITES_PER_TURN as usize, "at most a turn's worth at once");
+        for i in &first {
+            live.painted(*i, t0);
+            live.last_painted.insert(*i, t0);
+        }
+        live.granted = 0;
+        assert!(live.due(t0).is_empty(), "the budget is spent");
+        assert!(live.wait(t0, Duration::from_millis(100)) > Duration::ZERO, "so the loop doesn't spin");
+        let later = live.due(t0 + Duration::from_millis(20));
+        assert_eq!(later.len(), 2, "the rest come at 120 a second");
+        assert!(later.iter().all(|i| !first.contains(i)), "the ones that waited go first: {first:?} then {later:?}");
+    }
+
+    #[test]
+    fn due_keys_go_least_recently_painted_first() {
+        let (mut live, _started) = five_live_keys();
+        let t0 = Instant::now();
+        for (i, ago) in [(0, 5), (1, 1), (2, 9), (3, 3), (4, 7)] {
+            live.last_painted.insert(i, t0 - Duration::from_secs(ago));
+        }
+        assert_eq!(live.due(t0), vec![2, 4, 0, 3]);
+    }
+
+    #[test]
+    fn a_press_or_page_change_is_never_held_back_but_animation_yields_to_it() {
+        let (mut live, _started) = five_live_keys();
+        let t0 = Instant::now();
+        // Fifteen writes nobody asked the budget about (a page change)...
+        for _ in 0..15 {
+            live.budget.spend(t0);
+        }
+        // ...leave nothing for background writes this turn.
+        assert!(live.due(t0).is_empty());
+    }
+
+    #[test]
+    fn a_new_page_restarts_animation_and_stops_the_old_pages() {
+        let src = "[[page]]\nname = \"B\"\n";
+        let (mut live, _) = fake();
+        let t0 = Instant::now();
+        live.reconcile(&config(src), None);
+        live.anim.drawn(3, t0, omadeck_core::art::Next::Frame(Duration::from_millis(50)), Duration::ZERO);
+        live.reconcile(&config(src), None);
+        assert_eq!(live.anim.due(t0 + Duration::from_secs(1)), vec![3], "a reload keeps it going");
+        live.reconcile(&config(src), Some("B"));
+        assert!(live.anim.due(t0 + Duration::from_secs(1)).is_empty());
+    }
+
+    #[test]
+    fn a_live_key_past_the_decks_last_key_is_not_started() {
+        // It could never be painted, so the loop would never stop waking for it.
+        let (mut live, started) = fake();
+        live.set_deck(&omadeck_core::DeckInfo::fallback());
+        live.reconcile(&config("[[key]]\nindex = 20\n[key.source]\ntype = \"cpu\"\n"), None);
+        assert!(started.borrow().is_empty());
+        assert_eq!(live.wait(Instant::now(), Duration::from_millis(100)), Duration::from_millis(100));
     }
 }

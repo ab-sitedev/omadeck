@@ -40,6 +40,10 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo
     on the x axis, gaps left empty, fixed 0–1 scale) or a 270° arc gauge.
   - `warn`/`crit` (0–1) colour the bar, spark columns or gauge in the theme's `yellow`/`red`
     (fallbacks when a theme has none); `tint_value = true` colours the value too.
+  - Animated GIF icons play on the deck (frame delays, loop count, key-level `max_fps`, default
+    15), decoded once in the background. Live repaints and frames share a write budget of 120
+    key writes/s, 4 per loop turn, so presses never wait on animation.
+  - Fix: a live key whose index is past the deck's last key no longer keeps the loop spinning.
   - Changing only how a live key looks (caption, display, max_fps) no longer restarts its
     source or loses its history.
   - `omadeckd snapshot` asks the running daemon to draw the page it's showing (history and
@@ -56,10 +60,10 @@ Keep this list current; it's what to look at when a rebase conflicts.
 | `crates/omadeck-core/src/lib.rs` | `pub mod live;`, `pub mod art;` |
 | `crates/omadeck-core/src/render.rs` | `pressed`, `icon`, `glyph`, `draw_line`, `draw_block` and `solid` are `pub(crate)` (visibility only); a `#[cfg(test)] Renderer::bare()` |
 | `crates/omadeck-core/src/ipc.rs` | `Command::Snapshot { path, page }` (older daemons skip it) |
-| `crates/omadeckd/src/main.rs` | `mod live; mod sched; mod shot;`; the `Snapshot` command; `snapshot` asks the daemon first and lays keys out with `shot::compose`; `set_key_size` on connect; a `Live` passed to the paint functions; `reconcile` on reload and page change; `set_active` on connect/disconnect; `pump` + `paint_due` each turn; the button read waits `live.wait(…)` instead of a fixed 100 ms; a `pressed` set; live faces in `snapshot` |
+| `crates/omadeckd/src/main.rs` | `mod anim; mod live; mod sched; mod shot;`; the `Snapshot` command; `snapshot` asks the daemon first and lays keys out with `shot::compose`; `set_deck` on connect; a `Live` passed to the paint functions; `reconcile` on reload and page change; `set_active` on connect/disconnect; `pump` + `paint_due` each turn; the button read waits `live.wait(…)` instead of a fixed 100 ms; a `pressed` set; live faces in `snapshot` |
 | `crates/omadeckd/Cargo.toml`, `Cargo.lock` | `libc` (already in the lock; used to signal a command's process group); dev-dependency `elgato-streamdeck` (already in the lock; `examples/frame-budget.rs`) |
 
 Fork-only files: `FORK.md`, `CLAUDE.md`, `docs/design/live-keys.md`,
 `docs/design/key-art.md`, `crates/omadeck-core/src/live.rs`, `crates/omadeck-core/src/live/`,
-`crates/omadeck-core/src/art.rs`, `crates/omadeck-core/src/art/`, `crates/omadeckd/src/sched.rs`,
+`crates/omadeck-core/src/art.rs`, `crates/omadeck-core/src/art/`, `crates/omadeckd/src/sched.rs`, `crates/omadeckd/src/anim.rs`,
 `crates/omadeckd/src/shot.rs`, `crates/omadeckd/src/live/`, `crates/omadeckd/examples/`, `examples/live/`.

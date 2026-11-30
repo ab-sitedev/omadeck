@@ -1,6 +1,7 @@
 //! omadeckd — owns the Stream Deck: paints key faces, runs actions on press, follows
 //! config and Omarchy theme changes live, and survives unplug/replug.
 
+mod anim;
 mod hold;
 mod hub;
 mod live;
@@ -469,7 +470,7 @@ fn connect(hid: &mut HidApi, cfg: &Config, page: Option<&str>, renderer: &mut Re
         serial,
         deck.dev.firmware_version().unwrap_or_default()
     );
-    live.set_key_size(deck.info.key_size);
+    live.set_deck(&deck.info);
     live.set_active(true, cfg, page);
     if let Err(e) = paint_all(&deck, cfg, page, renderer, live) {
         log::warn!("initial paint failed: {e}");
