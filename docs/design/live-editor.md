@@ -237,8 +237,14 @@ scroll bar) and checked with `grim` screenshots.
 - **The Live section** ✅: GPU temp shows only gpu options (Show, GPU, Sample every), its
   thresholds in °C (80, 92); the mute key shows Command, the schedule switch, and its `on`
   and `off` state groups with theme colour names and a thumbnail of the key in each state.
-- **Typing doesn't apply** ✅: text set in the weather key's Command left config.toml
-  unchanged (same checksum).
+- **Free text applies on Enter or focus-out, not while typing** ✅ (keys sent with `wtype` only
+  while the scratch window was the active one): text set in the weather key's Command left
+  config.toml unchanged (same checksum); Tab onto the row's own Apply button still didn't
+  apply it; Tab out of the row did, and the daemon restarted the command once. A clock Format
+  applied with Enter: the daemon restarted the clock once with the new format.
+- **An invalid value is shown, not written** ✅: Format `%H:%M %Z` + Enter turned the row red
+  with "Not saved: the clock `format` has %Z, which isn't supported (use …)" under it, and
+  config.toml kept its checksum. A valid format then cleared the error.
 - **A look change doesn't restart the source** ✅: the CPU key's caption (applied per keystroke)
   and `tint_value` were saved and reloaded by the daemon with no "live source stopped" or
   "live, …" lines for that key.
@@ -247,3 +253,10 @@ scroll bar) and checked with `grim` screenshots.
   made from. The page's keys parse to exactly the same TOML as the hand-written Stats keys 1–6
   and Home keys 10 and 11 (`warn = 0.8`, `crit = 0.92` from this GPU's `nvidia-smi`). With the
   scripts deleted first, the toasts said which were copied, and the copies are executable.
+- **On the real config, with the installed build** ✅ (config backed up first to
+  `~/.local/state/omadeck/backups/config-2026-11-30T191906Z-before-live-editor-preset-check.toml`):
+  a "Preset check" page made in the app and filled from the eight presets matched the
+  hand-written keys exactly (as parsed TOML); no script was copied (all four were there, and
+  are unchanged); the page was then deleted in the app. The config afterwards parses to
+  exactly the backup; the only text difference is the Stats keys' `[page.key.source]` tables,
+  now written `type` first (rule 12) instead of alphabetically.
