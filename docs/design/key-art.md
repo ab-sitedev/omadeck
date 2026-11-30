@@ -225,9 +225,12 @@ one sample per pixel column.
 | `live`: `changing_how_a_key_looks_does_not_restart_its_source`, `a_keys_history_is_forgotten_when_its_source_changes` | 4 |
 | `live`: `each_sample_with_progress_goes_into_the_keys_history`, `returning_to_a_page_shows_its_history_with_the_time_away_as_a_gap`, `the_history_holds_one_sample_per_pixel_of_the_decks_keys` | 5 |
 | `live`: `a_spark_key_is_repainted_on_every_sample_even_if_the_value_is_the_same` | 6 |
+| `shot`: `the_running_daemon_draws_the_page_it_shows`, `a_daemon_showing_another_page_or_without_a_deck_is_not_asked`, `without_a_daemon_or_an_answer_the_snapshot_is_drawn_here`, `a_snapshot_lays_the_keys_out_like_the_deck` | 11 |
 
 ## Manual checks
 
 - Frame budget numbers above. ✅ (2026-11-29)
 - `cargo run -p omadeckd --example key-art -- out.png 72`: every display style with this
   machine's font and theme; the spark's value stays readable over the graph at 72 px. ✅
+- With the daemon running a CPU spark (250 ms) and a RAM gauge on the deck, `omadeckd snapshot`
+  after 7 s shows ~28 columns of history: the daemon drew it. ✅

@@ -7,6 +7,7 @@ mod live;
 mod nav;
 mod scan;
 mod sched;
+mod shot;
 mod status;
 mod worker;
 
@@ -258,6 +259,17 @@ fn run() -> Result<()> {
         for cmd in hub.commands() {
             match cmd {
                 Command::ShowPage { page } => show = Some(page),
+                Command::Snapshot { path, page } => {
+                    if let Some(d) = &deck
+                        && page.as_deref() == nav.current()
+                        && let Some(keys) = cfg.page(nav.current())
+                    {
+                        let img = shot::compose(&d.info, |i| {
+                            live.draw(&mut renderer, keys.get(i), &cfg.style, shot::KEY_PX, i)
+                        });
+                        shot::save(img, &path);
+                    }
+                }
             }
         }
         if let Some(page) = show {
@@ -521,6 +533,10 @@ fn write_key(
 
 /// Render the configured layout to a PNG, the way it looks on the hardware.
 fn snapshot(out: &Path, page: Option<&str>) -> Result<()> {
+    // The running daemon draws what's on the deck (history and all), if it's showing this page.
+    if paths::socket_path().is_ok_and(|s| shot::from_daemon(&s, out, page)) {
+        return Ok(());
+    }
     let cfg = Config::load()?;
     let keys = cfg.page(page).with_context(|| format!("no page named {}", page.unwrap_or_default()))?;
     let info = device::detect().into_iter().next().unwrap_or_else(DeckInfo::fallback);
@@ -534,16 +550,10 @@ fn snapshot(out: &Path, page: Option<&str>) -> Result<()> {
             Some((k.index, (live::sample_once(k.index, &source)?, source)))
         })
         .collect();
-    let size = 144u32;
-    let gap = 18u32;
-    let (w, h) = (info.cols as u32 * (size + gap) + gap, info.rows as u32 * (size + gap) + gap);
-    let mut canvas = image::RgbaImage::from_pixel(w, h, image::Rgba([10, 10, 12, 255]));
-    for i in 0..info.key_count() {
+    let canvas = shot::compose(&info, |i| {
         let lf = live.get(&i).map(|(f, s)| omadeck_core::art::LiveView::new(f, s));
-        let face = art.render(&mut renderer, keys.get(i), lf, &cfg.style, size, false);
-        let (r, c) = (i as u32 / info.cols as u32, i as u32 % info.cols as u32);
-        image::imageops::overlay(&mut canvas, &face, (gap + c * (size + gap)) as i64, (gap + r * (size + gap)) as i64);
-    }
+        art.render(&mut renderer, keys.get(i), lf, &cfg.style, shot::KEY_PX, false)
+    });
     canvas.save(out)?;
     Ok(())
 }

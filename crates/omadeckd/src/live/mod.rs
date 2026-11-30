@@ -256,6 +256,12 @@ impl Live {
         img
     }
 
+    /// Draw key `i` as it is now, without counting it as painted (for a snapshot).
+    pub fn draw(&mut self, r: &mut Renderer, key: Option<&KeyConfig>, style: &Style, size: u32, i: u8) -> RgbaImage {
+        let live = view(&self.running, &self.sched, &self.memory, &self.page, i);
+        self.art.render(r, key, live, style, size, false)
+    }
+
     /// Key `i` was just drawn with its current face.
     pub fn painted(&mut self, i: u8, now: Instant) {
         self.sched.painted(i, now);

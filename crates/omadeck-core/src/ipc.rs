@@ -51,6 +51,9 @@ pub enum Event {
 pub enum Command {
     /// Show a page on the deck (`None` is home), e.g. the one being edited.
     ShowPage { page: Option<String> },
+    /// Fork (`docs/design/key-art.md`): draw `page`, if it's the one on the deck, to the
+    /// absolute PNG `path`, as the deck shows it. Older daemons ignore it.
+    Snapshot { path: String, page: Option<String> },
 }
 
 fn line<T: Serialize>(v: &T) -> String {
