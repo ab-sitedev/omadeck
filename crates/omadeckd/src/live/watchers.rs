@@ -1,6 +1,7 @@
-//! Tests of the state watchers shipped in `examples/live/`, run the way a command source runs
-//! them, against stand-ins for `pactl`, `hyprctl` and `omarchy-audio-output-sink` (small `sh`
-//! scripts reading files this test writes). Nothing here touches the real sound or screen.
+//! Tests of the state watchers and actions shipped in `examples/live/`, watchers run the way a
+//! command source runs them, against stand-ins for `pactl`, `hyprctl`, `omarchy-osd`,
+//! `omarchy-audio-output-volume` and `omarchy-audio-output-sink` (small `sh` scripts reading
+//! and writing files this test owns). Nothing here touches the real sound or screen.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -19,6 +20,12 @@ case $1 in
   get-default-sink) cat "$d/default" ;;
   get-sink-mute) echo "Mute: $(cat "$d/sink-$2")" ;;
   get-source-mute) echo "Mute: $(cat "$d/source-$2")" ;;
+  get-sink-volume) echo "Volume: front-left: 14418 /  22% / -39.46 dB,   front-right: 14418 /  22% / -39.46 dB" ;;
+  set-sink-mute)
+    case $3 in 0 | no | false) v=no ;; *) v=yes ;; esac
+    echo "$v" > "$d/sink-$2"
+    echo "set-sink-mute $2 $3" >> "$d/calls"
+    echo "Event 'change' on sink #57" >> "$d/events" ;;
   subscribe)
     while :; do
       if mv "$d/events" "$d/events.taken" 2>/dev/null; then cat "$d/events.taken"; fi
@@ -35,19 +42,45 @@ exit "$(cat "$OMADECK_STUBS/status")"
 
 const OUTPUT_SINK: &str = "#!/bin/sh\ncat \"$OMADECK_STUBS/controlled\"\n";
 
+/// Programs that only say they were run.
+const CALLED: &str = "#!/bin/sh\necho \"${0##*/} $*\" >> \"$OMADECK_STUBS/calls\"\n";
+
 impl Stubs {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("omadeck-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         let s = Self { dir };
-        for (prog, body) in [("pactl", PACTL), ("hyprctl", HYPRCTL), ("omarchy-audio-output-sink", OUTPUT_SINK)] {
+        for (prog, body) in [
+            ("pactl", PACTL),
+            ("hyprctl", HYPRCTL),
+            ("omarchy-audio-output-sink", OUTPUT_SINK),
+            ("omarchy-osd", CALLED),
+            ("omarchy-audio-output-volume", CALLED),
+        ] {
             s.set(&format!("bin/{prog}"), body);
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(s.dir.join("bin").join(prog), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         s.set("status", "0");
+        s.set("calls", "");
         s
+    }
+
+    fn get(&self, file: &str) -> String {
+        std::fs::read_to_string(self.dir.join(file)).unwrap().trim().to_string()
+    }
+
+    /// Run `script` from `examples/live/` as a key's action does, and wait for it to finish.
+    fn act(&self, script: &str) {
+        let path = format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+        let status = std::process::Command::new("bash")
+            .arg(example(script))
+            .env("OMADECK_STUBS", &self.dir)
+            .env("PATH", path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{script} failed: {status}");
     }
 
     fn set(&self, file: &str, text: &str) {
@@ -239,4 +272,34 @@ fn the_mute_watcher_says_unknown_when_it_cannot_tell() {
     s.set("controlled", "");
     let (_r, rx) = s.run("mute-watch.sh", "");
     assert_eq!(next_state(&rx), "unknown");
+}
+
+#[test]
+fn the_mute_action_unmutes_both_sinks_when_either_is_muted() {
+    let s = audio("act-unmute");
+    s.set("sink-dsp", "yes");
+    s.act("mute-toggle.sh");
+    assert_eq!((s.get("sink-dsp"), s.get("sink-speakers")), ("no".into(), "no".into()));
+    assert!(!s.get("calls").contains("omarchy-audio-output-volume"), "Omarchy's toggle would mute the speakers");
+    assert!(s.get("calls").contains("omarchy-osd -i volume-high -p 22"), "{}", s.get("calls"));
+}
+
+#[test]
+fn the_mute_action_mutes_the_omarchy_way_when_nothing_is_muted() {
+    let s = audio("act-mute");
+    s.act("mute-toggle.sh");
+    assert_eq!(s.get("calls"), "omarchy-audio-output-volume mute-toggle");
+}
+
+#[test]
+fn a_key_muted_by_its_default_sink_is_unmuted_by_a_press() {
+    let s = audio("act-key");
+    let (_r, rx) = s.run("mute-watch.sh", "");
+    assert_eq!(next_state(&rx), "off");
+    // Muted elsewhere, on the default (DSP) sink the volume keys don't control.
+    s.set("sink-dsp", "yes");
+    s.event("Event 'change' on sink #60");
+    assert_eq!(next_state(&rx), "on");
+    s.act("mute-toggle.sh");
+    assert_eq!(next_state(&rx), "off");
 }

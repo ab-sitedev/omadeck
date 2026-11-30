@@ -66,7 +66,8 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo
     Interval commands are run at once instead.
   - `examples/live/mute-watch.sh` (sound output, or `input` for the microphone; event-driven
     via `pactl subscribe`) and `examples/live/nightlight-watch.sh` (polls hyprsunset every
-    1 s; it has no events).
+    1 s; it has no events), and `examples/live/mute-toggle.sh`, a Mute action that unmutes
+    both sinks the watcher looks at when either is muted.
 
 ## Where the fork touches upstream files
 

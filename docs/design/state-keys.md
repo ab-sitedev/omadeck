@@ -76,8 +76,8 @@ index = 10
 glyph = "f075f"                 # the configured face: shown until the source reports, and
                                 # for a state with no table below
 [key.action]
-type = "app"
-command = "omarchy audio output volume mute-toggle"
+type = "script"
+path = "live/mute-toggle.sh"    # unmutes both sinks if either is muted, else Omarchy's toggle
 
 [key.source]
 type = "command"
@@ -141,7 +141,13 @@ end-of-file falls back to sleeping.
 | `live/mute-watch.sh input` | `on` while the default microphone is muted | `pactl subscribe`: source and server events |
 | `live/nightlight-watch.sh [SECONDS]` | `on` while hyprsunset's temperature is below 6000 K (Omarchy's test) | polls `hyprctl hyprsunset temperature` every `SECONDS` (default 1) |
 
-Each prints its state once at start, again on every change, and on every newline on stdin.
+And one action:
+
+| Script | Does |
+|--------|------|
+| `live/mute-toggle.sh` (a `script` action) | If either sink `mute-watch.sh` looks at is muted, unmutes both (with Omarchy's OSD); otherwise runs `omarchy-audio-output-volume mute-toggle`. Without it, a key showing muted because of the default sink couldn't unmute it: Omarchy's toggle only touches the sink it controls. |
+
+Each watcher prints its state once at start, again on every change, and on every newline on stdin.
 Each prints `{"state":"unknown"}` if it can't read the state (no sink, no `pactl`), which
 draws the configured face.
 
@@ -229,6 +235,8 @@ draws the configured face.
 - **The mute watcher reads the sink the key toggles,** not `@DEFAULT_AUDIO_SINK@` as in the
   brief's example: Omarchy's mute toggles the sink `omarchy-audio-output-sink` resolves. It
   also counts a muted default sink as muted, since either one silences the output.
+- **The Home Mute key runs `live/mute-toggle.sh`,** not Omarchy's toggle directly, so a press
+  undoes whichever mute the key is showing.
 - **One script for output and microphone:** `mute-watch.sh input` instead of a second script.
 - **Long-running commands' stdin is now a pipe**, not `/dev/null`. That's how "re-read now"
   reaches a script, and it applies to every long-running command source (`nvidia-smi` for
@@ -266,6 +274,7 @@ draws the configured face.
 | `live/watchers`: `the_night_light_watcher_says_on_below_6000_k`, `the_night_light_watcher_reads_a_failed_query_as_off`, `the_night_light_watcher_reports_only_changes_unless_asked`, `the_night_light_watcher_answers_a_request_at_once`, `the_night_light_watcher_still_polls_with_no_one_to_ask_it` | night light watcher, 10 |
 | `live/watchers`: `the_mute_watcher_follows_the_sink_omarchy_controls_by_its_events`, `the_mute_watcher_counts_a_muted_default_sink_as_muted`, `the_mute_watcher_ignores_events_that_are_not_about_sinks`, `the_mute_watcher_answers_a_request_even_without_a_change`, `the_mute_watcher_says_unknown_when_it_cannot_tell` | mute watcher, 10 |
 | `live/watchers`: `the_microphone_watcher_follows_the_default_source` | microphone watcher |
+| `live/watchers`: `the_mute_action_unmutes_both_sinks_when_either_is_muted`, `the_mute_action_mutes_the_omarchy_way_when_nothing_is_muted`, `a_key_muted_by_its_default_sink_is_unmuted_by_a_press` | mute action |
 
 ## Manual checks
 
