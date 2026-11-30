@@ -132,6 +132,20 @@ pub fn gauge(img: &mut RgbaImage, progress: Option<f32>, track: Rgb, fill: Rgb) 
     }
 }
 
+/// Only the filled part of a gauge, over a key that already has the empty gauge (drawn with
+/// [`gauge`] and no progress) on `bg`. The result is exactly `gauge` with `progress`.
+pub fn gauge_fill(img: &mut RgbaImage, progress: f32, bg: Rgb, track: Rgb, fill: Rgb) {
+    let mut ring = RgbaImage::from_pixel(img.width(), img.height(), Rgba([bg.0, bg.1, bg.2, 255]));
+    gauge(&mut ring, Some(progress), track, fill);
+    let mut empty = RgbaImage::from_pixel(img.width(), img.height(), Rgba([bg.0, bg.1, bg.2, 255]));
+    gauge(&mut empty, None, track, fill);
+    for ((dst, full), none) in img.pixels_mut().zip(ring.pixels()).zip(empty.pixels()) {
+        if full != none {
+            *dst = *full;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +250,18 @@ mod tests {
         assert!(x == 36 && y < 20, "half way is the top centre: {x},{y}");
         assert_eq!(px(&img, 36, 36), BG, "the middle is left for the value");
         assert_eq!(px(&img, 36, 70), BG, "the bottom is open");
+    }
+
+    #[test]
+    fn a_gauge_filled_over_its_empty_track_is_the_same_gauge() {
+        for p in [0.0, 0.004, 0.37, 0.5, 0.999, 1.0] {
+            let mut whole = key();
+            gauge(&mut whole, Some(p), BLUE, RED);
+            let mut layered = key();
+            gauge(&mut layered, None, BLUE, RED);
+            gauge_fill(&mut layered, p, BG, BLUE, RED);
+            assert!(whole == layered, "{p}");
+        }
     }
 
     #[test]

@@ -542,6 +542,7 @@ fn snapshot(out: &Path, page: Option<&str>) -> Result<()> {
     let info = device::detect().into_iter().next().unwrap_or_else(DeckInfo::fallback);
     let mut renderer = Renderer::new(&cfg.style);
     let mut art = omadeck_core::art::KeyArt::new();
+    art.load_theme();
     // One sample of each live key, so the picture matches the deck.
     let live: std::collections::HashMap<u8, _> = keys
         .iter()

@@ -83,6 +83,8 @@ pub struct Live {
     /// Last face of every live key, by page and key.
     memory: HashMap<(Option<String>, u8), Memo>,
     art: KeyArt,
+    /// Whether to follow the Omarchy theme's warning/error colours (not in tests).
+    read_theme: bool,
     /// The deck's key width in pixels: one history column each.
     key_px: u32,
 }
@@ -90,7 +92,10 @@ pub struct Live {
 impl Live {
     /// Inactive until [`Live::set_active`] says a deck is connected.
     pub fn new() -> Self {
-        Self::with_starter(Box::new(start))
+        let mut live = Self::with_starter(Box::new(start));
+        live.read_theme = true;
+        live.art.load_theme();
+        live
     }
 
     pub fn with_starter(start: Starter) -> Self {
@@ -106,6 +111,7 @@ impl Live {
             page: None,
             memory: HashMap::new(),
             art: KeyArt::new(),
+            read_theme: false,
             key_px: DEFAULT_KEY_PX,
         }
     }
@@ -136,6 +142,10 @@ impl Live {
     /// stopped or started.
     pub fn reconcile(&mut self, cfg: &Config, page: Option<&str>) {
         self.page = page.map(str::to_string);
+        // Called on every reload, which is also how a theme change arrives.
+        if self.read_theme {
+            self.art.load_theme();
+        }
         let mut wanted = BTreeMap::new();
         for k in cfg.page(page).into_iter().flat_map(|keys| keys.iter()) {
             match LiveSource::of(k) {

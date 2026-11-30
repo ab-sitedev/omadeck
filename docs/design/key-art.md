@@ -1,7 +1,7 @@
 # Key art: display styles, thresholds, animated GIFs
 
 **Status:** fork feature (ab-sitedev/omadeck), not in upstream · builds on
-[live keys](live-keys.md) · **Done:** frame budget, display styles · **Next:** thresholds,
+[live keys](live-keys.md) · **Done:** frame budget, display styles, thresholds · **Next:**
 GIF animation, render caching
 
 ## Why
@@ -225,6 +225,10 @@ one sample per pixel column.
 | `live`: `changing_how_a_key_looks_does_not_restart_its_source`, `a_keys_history_is_forgotten_when_its_source_changes` | 4 |
 | `live`: `each_sample_with_progress_goes_into_the_keys_history`, `returning_to_a_page_shows_its_history_with_the_time_away_as_a_gap`, `the_history_holds_one_sample_per_pixel_of_the_decks_keys` | 5 |
 | `live`: `a_spark_key_is_repainted_on_every_sample_even_if_the_value_is_the_same` | 6 |
+| core `live`: `warn_and_crit_are_read_and_checked` | config, 7 |
+| core `art/alert`: `levels_start_at_the_threshold`, `either_threshold_may_be_left_out`, `the_themes_yellow_and_red_are_the_warning_and_error_colours`, `a_theme_without_them_falls_back`, `a_warning_colour_like_the_accent_is_swapped_for_orange` | 7 |
+| core `art`: `a_bar_past_warn_or_crit_takes_the_alert_colour`, `a_gauge_past_crit_is_filled_in_the_error_colour`, `spark_columns_past_a_threshold_take_its_colour`, `threshold_colours_win_over_a_commands_progress_color`, `tint_value_colours_the_value_as_well`, `without_follow_theme_the_fallback_colours_are_used` | 7 |
+| core `art`: `a_live_key_without_a_caption_is_laid_out_as_upstream_lays_out_a_label`; core `art/draw`: `a_gauge_filled_over_its_empty_track_is_the_same_gauge` | 3, 10 |
 | `shot`: `the_running_daemon_draws_the_page_it_shows`, `a_daemon_showing_another_page_or_without_a_deck_is_not_asked`, `without_a_daemon_or_an_answer_the_snapshot_is_drawn_here`, `a_snapshot_lays_the_keys_out_like_the_deck` | 11 |
 
 ## Manual checks
@@ -234,3 +238,6 @@ one sample per pixel column.
   machine's font and theme; the spark's value stays readable over the graph at 72 px. ✅
 - With the daemon running a CPU spark (250 ms) and a RAM gauge on the deck, `omadeckd snapshot`
   after 7 s shows ~28 columns of history: the daemon drew it. ✅
+- `examples/key-art.rs` with the Starship theme: warn is its yellow `#ffc27a` (pale against the
+  orange accent), crit its red `#ff5f4a`; spark columns past a threshold are coloured, earlier
+  ones keep the accent; `tint_value` colours the value. ✅

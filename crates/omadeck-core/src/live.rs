@@ -37,6 +37,12 @@ pub struct LiveSource {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Look {
     pub display: Display,
+    /// 0–1: from here on the bar, spark or gauge takes the theme's warning colour.
+    pub warn: Option<f32>,
+    /// 0–1: … its error colour.
+    pub crit: Option<f32>,
+    /// Colour the value text by the thresholds too.
+    pub tint_value: bool,
 }
 
 /// What a live key draws with its value.
@@ -136,7 +142,17 @@ impl LiveSource {
             "display",
             &[("bar", Display::Bar), ("number", Display::Number), ("spark", Display::Spark), ("gauge", Display::Gauge)],
         )?;
-        Ok(Self { kind, max_fps, caption, look: Look { display } })
+        let (warn, crit) = (fraction(t, "warn")?, fraction(t, "crit")?);
+        if let (Some(w), Some(c)) = (warn, crit)
+            && c < w
+        {
+            bail!("`crit` ({c}) should be at least `warn` ({w})");
+        }
+        let tint_value = match t.get("tint_value") {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| anyhow!("`tint_value` should be true or false"))?,
+        };
+        Ok(Self { kind, max_fps, caption, look: Look { display, warn, crit, tint_value } })
     }
 
     /// Whether `other` runs the same thing (and so can keep running, with its history), even
@@ -219,6 +235,17 @@ fn choice<T: Copy>(t: &toml::Table, name: &str, options: &[(&str, T)]) -> Result
         .and_then(|s| options.iter().find(|(w, _)| *w == s))
         .map(|(_, o)| *o)
         .ok_or_else(|| anyhow!("`{name}` should be one of {}", words.join(", ")))
+}
+
+/// A threshold between 0 and 1, if it's set.
+fn fraction(t: &toml::Table, name: &str) -> Result<Option<f32>> {
+    t.get(name)
+        .map(|v| {
+            number(v)
+                .filter(|n| (0.0..=1.0).contains(n))
+                .ok_or_else(|| anyhow!("`{name}` should be a number from 0 to 1, like 0.75"))
+        })
+        .transpose()
 }
 
 fn number(v: &toml::Value) -> Option<f32> {
@@ -511,6 +538,25 @@ mod tests {
         }
         let e = source("type = \"cpu\"\ndisplay = \"pie\"").unwrap_err().to_string();
         assert!(e.contains("`display`") && e.contains("\"spark\""), "{e}");
+    }
+
+    #[test]
+    fn warn_and_crit_are_read_and_checked() {
+        let s = source("type = \"gpu\"\nwarn = 0.75\ncrit = 0.9\ntint_value = true").unwrap();
+        assert_eq!((s.look.warn, s.look.crit, s.look.tint_value), (Some(0.75), Some(0.9), true));
+        let s = source("type = \"gpu\"\ncrit = 1").unwrap();
+        assert_eq!((s.look.warn, s.look.crit, s.look.tint_value), (None, Some(1.0), false));
+        for (bad, says) in [
+            ("warn = 75", "`warn`"),
+            ("crit = -0.1", "`crit`"),
+            ("warn = \"high\"", "`warn`"),
+            ("warn = 0.9\ncrit = 0.8", "at least `warn`"),
+            ("tint_value = \"yes\"", "`tint_value`"),
+        ] {
+            let e = source(&format!("type = \"cpu\"\n{bad}")).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+        assert!(s.same_feed(&source("type = \"gpu\"").unwrap()), "thresholds are only looks");
     }
 
     #[test]

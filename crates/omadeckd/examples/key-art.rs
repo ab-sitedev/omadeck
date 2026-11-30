@@ -19,6 +19,7 @@ fn main() -> anyhow::Result<()> {
     let cfg = Config::parse(&format!("[style]\nfollow_theme = true\n{}", include_str!("key-art.toml")))?;
     let mut r = Renderer::new(&cfg.style);
     let mut art = KeyArt::new();
+    art.load_theme();
 
     // A minute of something busy: a slow wave with a spike and a gap where the page was away.
     let t0 = Instant::now();

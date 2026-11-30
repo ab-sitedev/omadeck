@@ -261,7 +261,7 @@ impl Renderer {
     }
 
     /// Label without an icon: large, centred, wrapped onto up to three lines.
-    fn draw_block(&self, img: &mut RgbaImage, text: &str, color: Rgb) {
+    pub(crate) fn draw_block(&self, img: &mut RgbaImage, text: &str, color: Rgb) {
         let Some(font) = &self.font else { return };
         let s = img.width() as f32;
         let max_w = s * 0.90;
