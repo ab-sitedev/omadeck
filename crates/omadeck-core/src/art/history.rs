@@ -29,6 +29,16 @@ impl History {
         Self { cap: cap.max(1), columns: VecDeque::new(), edge: None, interval, rev: 0 }
     }
 
+    /// A graph of `columns` (oldest first) in `cap` columns, as another process drew it: the
+    /// configurator's copy of the daemon's history. It can't be added to.
+    pub fn from_columns(cap: usize, columns: impl IntoIterator<Item = Option<f32>>) -> Self {
+        let mut h = Self::new(cap, None);
+        h.columns = columns.into_iter().map(|c| c.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))).collect();
+        h.trim();
+        h.rev = 1;
+        h
+    }
+
     /// A sample taken at `at`. Intervals that went by without one become empty columns.
     pub fn push(&mut self, at: Instant, value: f32) {
         if let (Some(edge), Some(iv)) = (self.edge, self.interval) {

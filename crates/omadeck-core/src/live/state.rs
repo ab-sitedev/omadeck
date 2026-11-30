@@ -49,7 +49,8 @@ pub enum Role {
     Error,
 }
 
-const ROLES: [(&str, Role); 6] = [
+/// The theme colour names a state colour can use.
+pub const ROLES: [(&str, Role); 6] = [
     ("accent", Role::Accent),
     ("foreground", Role::Foreground),
     ("background", Role::Background),

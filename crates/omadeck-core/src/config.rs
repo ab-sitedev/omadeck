@@ -359,6 +359,8 @@ impl Config {
         for p in &mut clean.pages {
             p.keys.tidy();
         }
+        // Fork (docs/design/live-editor.md): live tables in a natural order, `type` first.
+        crate::live::form::tidy_config(&mut clean);
         let body = format!(
             "# omadeck configuration - edit by hand or with the `omadeck` app.\n\n{}",
             toml::to_string_pretty(&clean)?

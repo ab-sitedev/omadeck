@@ -1,0 +1,118 @@
+# The live keys of the config the presets were made from (2026-11-30), copied as written:
+# the Home page's mute and night light keys and the Stats page. Presets must reproduce them.
+
+[[key]]
+index = 10
+glyph = "󰝟"
+
+[key.action]
+type = "script"
+path = "live/mute-toggle.sh"
+
+[key.source]
+type = "command"
+command = "live/mute-watch.sh"
+
+[key.states.on]
+glyph = "f075f"
+background = "error"
+
+[key.states.off]
+glyph = "f057e"
+
+[[key]]
+index = 11
+glyph = "󰖔"
+
+[key.action]
+type = "app"
+command = "omarchy toggle nightlight"
+
+[key.source]
+type = "command"
+command = "live/nightlight-watch.sh"
+
+[key.states.on]
+glyph = "f0594"
+background = "warning"
+
+[[page]]
+name = "Stats"
+
+[[page.key]]
+index = 1
+label = "CPU"
+
+[page.key.action]
+type = "app"
+command = "omarchy launch or focus tui btop"
+
+[page.key.source]
+caption = "CPU"
+display = "spark"
+type = "cpu"
+
+[[page.key]]
+index = 2
+label = "Weather"
+
+[page.key.action]
+type = "none"
+
+[page.key.source]
+caption = "Weather"
+command = "WEATHER_UNITS=u live/weather.sh"
+interval_ms = 900000
+type = "command"
+
+[[page.key]]
+index = 3
+label = "GPU"
+
+[page.key.action]
+type = "none"
+
+[page.key.source]
+caption = "GPU"
+display = "spark"
+show = "util"
+type = "gpu"
+
+[[page.key]]
+index = 4
+label = "GPU temp"
+
+[page.key.action]
+type = "none"
+
+[page.key.source]
+caption = "GPU temp"
+crit = 0.92
+display = "gauge"
+show = "temp"
+type = "gpu"
+warn = 0.8
+
+[[page.key]]
+index = 5
+label = "RAM"
+
+[page.key.action]
+type = "none"
+
+[page.key.source]
+caption = "RAM"
+display = "gauge"
+type = "ram"
+
+[[page.key]]
+index = 6
+label = "Clock"
+
+[page.key.action]
+type = "none"
+
+[page.key.source]
+caption = "Time"
+format = "%H:%M"
+type = "clock"

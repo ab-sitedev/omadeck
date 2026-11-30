@@ -44,6 +44,9 @@ pub enum Event {
         index: u8,
         message: String,
     },
+    /// Fork (`docs/design/live-editor.md`): a live key's face, sent only to a window that asked
+    /// with `WatchFaces`.
+    KeyFace(Box<crate::live::feed::KeyFace>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +57,9 @@ pub enum Command {
     /// Fork (`docs/design/key-art.md`): draw `page`, if it's the one on the deck, to the
     /// absolute PNG `path`, as the deck shows it. Older daemons ignore it.
     Snapshot { path: String, page: Option<String> },
+    /// Fork (`docs/design/live-editor.md`): send this window the live faces of `page` while the
+    /// deck shows it. Older daemons ignore it.
+    WatchFaces { page: Option<String> },
 }
 
 fn line<T: Serialize>(v: &T) -> String {

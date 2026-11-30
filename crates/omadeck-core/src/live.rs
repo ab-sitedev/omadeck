@@ -5,12 +5,15 @@
 //! flattened `extra`, so `KeyConfig` is untouched and other omadeck versions keep it on save.
 
 pub mod clock;
+pub mod feed;
+pub mod form;
+pub mod preset;
 pub mod state;
 
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::KeyConfig;
 
@@ -22,6 +25,19 @@ pub const DEFAULT_MAX_FPS: f32 = 4.0;
 pub const MAX_FPS_LIMITS: (f32, f32) = (0.2, 15.0);
 /// The shortest `interval_ms` a source may ask for.
 pub const MIN_INTERVAL_MS: i64 = 100;
+/// `interval_ms` when a `cpu` source doesn't say.
+pub const CPU_INTERVAL_MS: i64 = 1000;
+/// `interval_ms` when a `ram` source doesn't say.
+pub const RAM_INTERVAL_MS: i64 = 2000;
+/// `interval_ms` when a `gpu` source doesn't say.
+pub const GPU_INTERVAL_MS: i64 = 1000;
+/// The words `show` takes for a `ram` source; the first is the default.
+pub const RAM_SHOW: [(&str, RamShow); 2] = [("percent", RamShow::Percent), ("used", RamShow::Used)];
+/// The words `show` takes for a `gpu` source; the first is the default.
+pub const GPU_SHOW: [(&str, GpuShow); 3] = [("util", GpuShow::Util), ("mem", GpuShow::Mem), ("temp", GpuShow::Temp)];
+/// The words `display` takes; the first is the default.
+pub const DISPLAYS: [(&str, Display); 4] =
+    [("bar", Display::Bar), ("number", Display::Number), ("spark", Display::Spark), ("gauge", Display::Gauge)];
 
 /// What makes a key live, read from its `[key.source]` table.
 #[derive(Debug, Clone, PartialEq)]
@@ -110,7 +126,7 @@ impl LiveSource {
             Some(v) => Some(v.as_str().ok_or_else(|| anyhow!("`caption` should be text"))?.to_string()),
         };
         let kind = match kind {
-            "cpu" => SourceKind::Cpu { interval: interval(t)?.unwrap_or(Duration::from_secs(1)) },
+            "cpu" => SourceKind::Cpu { interval: interval(t)?.unwrap_or(ms(CPU_INTERVAL_MS)) },
             "command" => {
                 let command = t
                     .get("command")
@@ -121,12 +137,12 @@ impl LiveSource {
                 SourceKind::Command { command: command.to_string(), interval: interval(t)? }
             }
             "ram" => SourceKind::Ram {
-                interval: interval(t)?.unwrap_or(Duration::from_secs(2)),
-                show: choice(t, "show", &[("percent", RamShow::Percent), ("used", RamShow::Used)])?,
+                interval: interval(t)?.unwrap_or(ms(RAM_INTERVAL_MS)),
+                show: choice(t, "show", &RAM_SHOW)?,
             },
             "gpu" => SourceKind::Gpu {
-                interval: interval(t)?.unwrap_or(Duration::from_secs(1)),
-                show: choice(t, "show", &[("util", GpuShow::Util), ("mem", GpuShow::Mem), ("temp", GpuShow::Temp)])?,
+                interval: interval(t)?.unwrap_or(ms(GPU_INTERVAL_MS)),
+                show: choice(t, "show", &GPU_SHOW)?,
                 gpu: match t.get("gpu") {
                     None => 0,
                     Some(v) => v
@@ -147,11 +163,7 @@ impl LiveSource {
             }
             other => SourceKind::Unknown { kind: other.to_string() },
         };
-        let display = choice(
-            t,
-            "display",
-            &[("bar", Display::Bar), ("number", Display::Number), ("spark", Display::Spark), ("gauge", Display::Gauge)],
-        )?;
+        let display = choice(t, "display", &DISPLAYS)?;
         let (warn, crit) = (fraction(t, "warn")?, fraction(t, "crit")?);
         if let (Some(w), Some(c)) = (warn, crit)
             && c < w
@@ -262,6 +274,10 @@ fn number(v: &toml::Value) -> Option<f32> {
     v.as_float().map(|f| f as f32).or_else(|| v.as_integer().map(|i| i as f32))
 }
 
+fn ms(n: i64) -> Duration {
+    Duration::from_millis(n as u64)
+}
+
 /// `interval_ms`, if it's set.
 fn interval(t: &toml::Table) -> Result<Option<Duration>> {
     match t.get("interval_ms") {
@@ -276,22 +292,31 @@ fn interval(t: &toml::Table) -> Result<Option<Duration>> {
 
 /// One update from a source. Every field is optional; a missing one keeps the key's own
 /// setting. Command sources send these as JSON lines, so unknown fields are ignored.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LiveFace {
     /// Replaces the label.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// Small text under the value; overrides the source's `caption` (`""` hides it).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub glyph: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
     /// Label colour.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     /// 0–1: a bar along the bottom edge.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub progress_color: Option<String>,
     /// The state a state key is in: picks its `[key.states.NAME]` face.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
 }
 
