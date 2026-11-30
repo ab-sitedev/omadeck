@@ -151,7 +151,7 @@ as caption).
    cpu, ram: ticker thread; clock: paced ticker                     │ Live::pump → Scheduler::offer
    command: supervisor thread + child process (own process group)   │   (+ remembered per page)
    gpu: the same supervisor around nvidia-smi -lms                  │ Scheduler::due(now) → paint those keys
-   later — workspace: Hyprland socket2 reader                       │ write_key → Renderer::render_live
+   later — workspace: Hyprland socket2 reader                       │ write_key → Live::render → KeyArt
                                                                     │ reader.read(Live::wait(now, 100 ms))
                                                                     ▼
                                                          StreamDeck (main thread only)
@@ -167,7 +167,8 @@ as caption).
 - `LiveFace` (Deserialize, PartialEq): the line protocol above. `LiveFace::from_line` parses one
   line; `apply(&key, default_glyph)` overlays the face on a copy of the key; `caption(&source)`
   picks the caption.
-- `Renderer::render_live(key, Some((face, source)), style, size, pressed)` renders the merged
+- `Renderer::render_live(key, Some((face, source)), style, size, pressed)` (now `KeyArt::render`,
+  see [key-art.md](key-art.md)) renders the merged
   key (with the captioned layout when there's a caption), draws the progress bar, then the
   pressed ring. `render.rs` only changes visibility: `pressed`, `icon`, `glyph`, `draw_line`
   and `solid` are `pub(crate)`.
@@ -195,7 +196,7 @@ as caption).
   CSV reader for `gpu`.
 - `main.rs` hooks, kept small: `reconcile` after a reload and in `show_page`; `set_active` on
   connect and disconnect; once per turn `pump`, then paint `due` keys (one flush); the button
-  read waits `Live::wait`; `write_key` renders through `render_live`; a `pressed` set so a live
+  read waits `Live::wait`; `write_key` renders through `Live::render`; a `pressed` set so a live
   repaint during a hold keeps the ring.
 
 ### Later

@@ -2,6 +2,7 @@
 //! action execution, device discovery and the daemon event protocol.
 
 pub mod action;
+pub mod art;
 pub mod config;
 pub mod device;
 pub mod ipc;

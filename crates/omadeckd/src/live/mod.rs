@@ -16,8 +16,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use omadeck_core::Config;
-use omadeck_core::live::{LiveFace, LiveSource, SourceKind};
+use omadeck_core::art::{History, KeyArt, LiveView};
+use omadeck_core::live::{Display, LiveFace, LiveSource, SourceKind};
+use omadeck_core::render::RgbaImage;
+use omadeck_core::{Config, KeyConfig, Renderer, Style};
 
 use crate::sched::Scheduler;
 
@@ -56,12 +58,16 @@ struct Running {
     _handle: Handle,
 }
 
-/// A key's last face, kept while its page isn't shown.
+/// A key's last face and its history, kept while its page isn't shown.
 struct Memo {
     source: LiveSource,
     face: LiveFace,
     at: Instant,
+    history: History,
 }
+
+/// History columns when no deck has said its key size yet (the MK.2's).
+const DEFAULT_KEY_PX: u32 = 72;
 
 pub struct Live {
     start: Starter,
@@ -76,6 +82,9 @@ pub struct Live {
     page: Option<String>,
     /// Last face of every live key, by page and key.
     memory: HashMap<(Option<String>, u8), Memo>,
+    art: KeyArt,
+    /// The deck's key width in pixels: one history column each.
+    key_px: u32,
 }
 
 impl Live {
@@ -96,6 +105,18 @@ impl Live {
             active: false,
             page: None,
             memory: HashMap::new(),
+            art: KeyArt::new(),
+            key_px: DEFAULT_KEY_PX,
+        }
+    }
+
+    /// The deck's key size, which is how many samples a history graph holds.
+    pub fn set_key_size(&mut self, px: u32) {
+        if px != self.key_px {
+            self.key_px = px;
+            for m in self.memory.values_mut() {
+                m.history.resize(px as usize);
+            }
         }
     }
 
@@ -110,8 +131,9 @@ impl Live {
         self.reconcile(cfg, page);
     }
 
-    /// Run exactly the sources of `page`'s keys (none while inactive). Sources that are the
-    /// same as before keep running; the rest are stopped or started.
+    /// Run exactly the sources of `page`'s keys (none while inactive). Sources that run the same
+    /// thing as before keep running, even if they're drawn differently now; the rest are
+    /// stopped or started.
     pub fn reconcile(&mut self, cfg: &Config, page: Option<&str>) {
         self.page = page.map(str::to_string);
         let mut wanted = BTreeMap::new();
@@ -126,17 +148,24 @@ impl Live {
         }
         // Forget faces of keys that are gone or whose source changed.
         self.memory.retain(|(p, i), m| {
-            cfg.key(p.as_deref(), *i).and_then(LiveSource::of).and_then(Result::ok).as_ref() == Some(&m.source)
+            cfg.key(p.as_deref(), *i)
+                .and_then(LiveSource::of)
+                .and_then(Result::ok)
+                .is_some_and(|s| s.same_feed(&m.source))
         });
         if !self.active {
             wanted.clear();
         }
-        self.running.retain(|i, r| {
-            let keep = wanted.get(i) == Some(&r.source);
-            if !keep {
-                log::info!("key {i}: live source stopped");
+        self.running.retain(|i, r| match wanted.get(i).filter(|w| w.same_feed(&r.source)) {
+            Some(w) => {
+                // Same feed, maybe a new look (caption, display, thresholds, max_fps).
+                r.source = w.clone();
+                true
             }
-            keep
+            None => {
+                log::info!("key {i}: live source stopped");
+                false
+            }
         });
         let running = &self.running;
         self.sched.retain(|i| running.contains_key(&i));
@@ -150,12 +179,14 @@ impl Live {
             }
             self.next_id += 1;
             let id = self.next_id;
-            let memo = self.memory.get(&(self.page.clone(), i)).filter(|m| m.source == source);
-            match (self.start)(&source, Sink { tx: self.tx.clone(), id, index: i }, memo.map(|m| m.at)) {
+            let mut memo = self.memory.get_mut(&(self.page.clone(), i)).filter(|m| m.source.same_feed(&source));
+            match (self.start)(&source, Sink { tx: self.tx.clone(), id, index: i }, memo.as_ref().map(|m| m.at)) {
                 Ok(handle) => {
                     log::info!("key {i}: live, {}", source.summary());
-                    if let Some(m) = memo {
-                        self.sched.offer(i, m.face.clone(), source.min_gap());
+                    if let Some(m) = memo.as_mut() {
+                        // Coming back after a pause: the graph gets the time away as a gap.
+                        m.history.catch_up(Instant::now());
+                        self.sched.offer_rev(i, m.face.clone(), rev(&source, &m.history), source.min_gap());
                     }
                     self.running.insert(i, Running { id, source, _handle: handle });
                 }
@@ -169,9 +200,20 @@ impl Live {
         for m in self.rx.try_iter() {
             // A face from a source that has since been stopped or replaced is stale.
             let Some(r) = self.running.get(&m.index).filter(|r| r.id == m.id) else { continue };
-            self.sched.offer(m.index, m.face.clone(), r.source.min_gap());
-            let memo = Memo { source: r.source.clone(), face: m.face, at: m.at };
-            self.memory.insert((self.page.clone(), m.index), memo);
+            let key_px = self.key_px as usize;
+            let memo = self.memory.entry((self.page.clone(), m.index)).or_insert_with(|| Memo {
+                source: r.source.clone(),
+                face: LiveFace::default(),
+                at: m.at,
+                history: History::new(key_px, r.source.interval()),
+            });
+            if let Some(p) = m.face.progress {
+                memo.history.push(m.at, p);
+            }
+            self.sched.offer_rev(m.index, m.face.clone(), rev(&r.source, &memo.history), r.source.min_gap());
+            memo.source = r.source.clone();
+            memo.face = m.face;
+            memo.at = m.at;
         }
     }
 
@@ -186,15 +228,56 @@ impl Live {
     }
 
     /// The face to draw key `i` with, and its source.
+    #[cfg(test)]
     pub fn face(&self, i: u8) -> Option<(&LiveFace, &LiveSource)> {
         let source = &self.running.get(&i)?.source;
         self.sched.face(i).map(|f| (f, source))
+    }
+
+    /// What key `i` shows right now, if its source has reported.
+    #[cfg(test)]
+    pub fn view(&self, i: u8) -> Option<LiveView<'_>> {
+        view(&self.running, &self.sched, &self.memory, &self.page, i)
+    }
+
+    /// Draw key `i` of the page being shown, live face and all, and note that it was painted.
+    pub fn render(
+        &mut self,
+        r: &mut Renderer,
+        key: Option<&KeyConfig>,
+        style: &Style,
+        size: u32,
+        i: u8,
+        pressed: bool,
+    ) -> RgbaImage {
+        let live = view(&self.running, &self.sched, &self.memory, &self.page, i);
+        let img = self.art.render(r, key, live, style, size, pressed);
+        self.painted(i, Instant::now());
+        img
     }
 
     /// Key `i` was just drawn with its current face.
     pub fn painted(&mut self, i: u8, now: Instant) {
         self.sched.painted(i, now);
     }
+}
+
+fn view<'a>(
+    running: &'a BTreeMap<u8, Running>,
+    sched: &'a Scheduler,
+    memory: &'a HashMap<(Option<String>, u8), Memo>,
+    page: &Option<String>,
+    i: u8,
+) -> Option<LiveView<'a>> {
+    let source = &running.get(&i)?.source;
+    let face = sched.face(i)?;
+    let history = memory.get(&(page.clone(), i)).map(|m| &m.history);
+    Some(LiveView { face, source, history })
+}
+
+/// What, besides the face, makes a key need repainting: a spark's history moving.
+fn rev(source: &LiveSource, history: &History) -> u64 {
+    if source.look.display == Display::Spark { history.rev() } else { 0 }
 }
 
 fn start(source: &LiveSource, sink: Sink, last: Option<Instant>) -> Result<Handle, String> {
@@ -434,5 +517,114 @@ mod tests {
         live.reconcile(&cfg, Some("B"));
         assert_eq!(face_on(&live, 3), None);
         assert!(live.due(Instant::now()).is_empty());
+    }
+
+    /// Send a face as the source started `n`-th, sampled at `at`.
+    fn send_at(started: &Started, n: usize, face: LiveFace, at: Instant) {
+        let s = started.borrow();
+        let sink = &s[n].1;
+        sink.tx.send(Msg { id: sink.id, index: sink.index, face, at }).unwrap();
+    }
+
+    fn progress(p: f32) -> LiveFace {
+        LiveFace { text: Some(format!("{:.0}%", p * 100.0)), progress: Some(p), ..Default::default() }
+    }
+
+    fn history_of(live: &Live, i: u8) -> Vec<Option<f32>> {
+        live.view(i).and_then(|v| v.history).map(|h| h.columns().collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn changing_how_a_key_looks_does_not_restart_its_source() {
+        let (mut live, started) = fake();
+        live.reconcile(&config(CPU_ON_3), None);
+        started.borrow()[0].1.send(progress(0.5));
+        live.pump();
+        for look in ["caption = \"CPU\"", "display = \"spark\"", "max_fps = 10", "display = \"gauge\"\ncaption = \"x\""]
+        {
+            live.reconcile(&config(&format!("{CPU_ON_3}{look}\n")), None);
+            assert_eq!(started.borrow().len(), 1, "{look} restarted the source");
+        }
+        let v = live.view(3).unwrap();
+        assert_eq!(
+            (v.source.look.display, v.source.caption.as_deref()),
+            (Display::Gauge, Some("x")),
+            "the new look is used"
+        );
+        assert_eq!(history_of(&live, 3), vec![Some(0.5)], "and the history is kept");
+    }
+
+    #[test]
+    fn each_sample_with_progress_goes_into_the_keys_history() {
+        let (mut live, started) = fake();
+        live.reconcile(&config(CPU_ON_3), None);
+        let t0 = Instant::now();
+        for (n, p) in [0.1, 0.2, 0.3].into_iter().enumerate() {
+            send_at(&started, 0, progress(p), t0 + Duration::from_secs(n as u64));
+        }
+        send_at(&started, 0, text("no progress"), t0 + Duration::from_secs(3));
+        live.pump();
+        assert_eq!(history_of(&live, 3), vec![Some(0.1), Some(0.2), Some(0.3)]);
+    }
+
+    #[test]
+    fn a_spark_key_is_repainted_on_every_sample_even_if_the_value_is_the_same() {
+        for (display, repaints) in [("spark", true), ("bar", false), ("gauge", false)] {
+            let (mut live, started) = fake();
+            live.reconcile(&config(&format!("{CPU_ON_3}display = \"{display}\"\n")), None);
+            let t0 = Instant::now();
+            send_at(&started, 0, progress(0.03), t0);
+            live.pump();
+            live.painted(3, t0);
+            send_at(&started, 0, progress(0.03), t0 + Duration::from_secs(1));
+            live.pump();
+            assert_eq!(!live.due(t0 + Duration::from_secs(1)).is_empty(), repaints, "{display}");
+        }
+    }
+
+    #[test]
+    fn returning_to_a_page_shows_its_history_with_the_time_away_as_a_gap() {
+        let src = "[[page]]\nname = \"Stats\"\n[[page.key]]\nindex = 0\n[page.key.source]\ntype = \"cpu\"\ndisplay = \"spark\"\n";
+        let (mut live, started) = fake();
+        let cfg = config(src);
+        live.reconcile(&cfg, Some("Stats"));
+        let away = Duration::from_secs(10);
+        let t0 = Instant::now() - away - Duration::from_secs(2);
+        send_at(&started, 0, progress(0.4), t0);
+        send_at(&started, 0, progress(0.5), t0 + Duration::from_secs(1));
+        live.pump();
+        live.reconcile(&cfg, None);
+        // Back about 11 s after the last sample: the gap is there before any new sample.
+        live.reconcile(&cfg, Some("Stats"));
+        let h = history_of(&live, 0);
+        assert_eq!(&h[..2], &[Some(0.4), Some(0.5)]);
+        assert!(h.len() >= 2 + 9 && h[2..].iter().all(Option::is_none), "{h:?}");
+        assert_eq!(live.due(Instant::now()), vec![0]);
+    }
+
+    #[test]
+    fn a_keys_history_is_forgotten_when_its_source_changes() {
+        let (mut live, started) = fake();
+        live.reconcile(&config(CPU_ON_3), None);
+        started.borrow()[0].1.send(progress(0.5));
+        live.pump();
+        live.reconcile(&config(&format!("{CPU_ON_3}interval_ms = 500\n")), None);
+        started.borrow()[1].1.send(progress(0.6));
+        live.pump();
+        assert_eq!(history_of(&live, 3), vec![Some(0.6)]);
+    }
+
+    #[test]
+    fn the_history_holds_one_sample_per_pixel_of_the_decks_keys() {
+        let (mut live, started) = fake();
+        live.set_key_size(4);
+        live.reconcile(&config(CPU_ON_3), None);
+        let t0 = Instant::now();
+        for n in 0..6 {
+            send_at(&started, 0, progress(n as f32 / 10.0), t0 + Duration::from_secs(n));
+        }
+        live.pump();
+        assert_eq!(history_of(&live, 3), vec![Some(0.2), Some(0.3), Some(0.4), Some(0.5)]);
+        assert_eq!(live.view(3).unwrap().history.unwrap().cap(), 4);
     }
 }

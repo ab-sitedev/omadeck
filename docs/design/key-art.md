@@ -1,7 +1,7 @@
 # Key art: display styles, thresholds, animated GIFs
 
 **Status:** fork feature (ab-sitedev/omadeck), not in upstream · builds on
-[live keys](live-keys.md) · **Done:** frame budget · **Next:** display styles, thresholds,
+[live keys](live-keys.md) · **Done:** frame budget, display styles · **Next:** thresholds,
 GIF animation, render caching
 
 ## Why
@@ -215,8 +215,19 @@ one sample per pixel column.
 
 | Test | Rule |
 |------|------|
-| *(filled in as each step lands)* | |
+| core `art/draw`: `a_progress_bar_fills_the_bottom_edge_in_proportion`, `a_spark_is_right_aligned_one_column_per_sample`, `a_spark_on_a_bigger_key_uses_wider_columns`, `a_step_in_the_history_is_joined_by_the_line`, `the_area_under_the_line_is_the_line_colour_faded`, `a_gauge_fills_its_arc_in_proportion`, `an_empty_or_full_gauge_is_all_track_or_all_fill` | display styles |
+| core `art/draw`: `a_gap_in_the_history_is_left_empty_and_not_joined`, `spark_columns_are_coloured_by_their_own_value` | 5, 7 |
+| core `art/history`: `samples_fill_from_the_right_and_the_oldest_scroll_off`, `sampling_jitter_does_not_make_gaps`, `missed_intervals_are_empty_columns_not_joined_up`, `coming_back_to_a_page_inserts_the_time_away_before_any_new_sample`, `a_short_pause_inserts_nothing`, `after_a_key_width_of_missing_time_the_graph_is_empty`, `old_samples_scroll_off_behind_a_gap`, `without_an_interval_a_pause_is_one_empty_column`, `values_are_kept_to_the_fixed_scale`, `a_smaller_key_keeps_the_newest_columns` | 5 |
+| core `art`: `a_key_with_nothing_live_is_drawn_exactly_as_upstream_draws_it`, `the_bar_display_is_the_default_and_draws_the_bar`, `the_number_display_never_draws_a_bar` | 3 |
+| core `art`: `a_spark_fills_the_key_with_its_history`, `a_spark_with_no_history_shows_only_the_current_sample`, `a_gauge_shows_progress_round_an_arc`, `spark_and_gauge_keys_still_show_the_pressed_ring` | display styles, 11 |
+| core `live`: `a_display_style_is_read_and_checked`, `only_what_a_source_runs_decides_whether_it_is_the_same_feed` | config, 4 |
+| `sched`: `a_moved_graph_is_repainted_even_if_the_face_is_the_same` | 6 |
+| `live`: `changing_how_a_key_looks_does_not_restart_its_source`, `a_keys_history_is_forgotten_when_its_source_changes` | 4 |
+| `live`: `each_sample_with_progress_goes_into_the_keys_history`, `returning_to_a_page_shows_its_history_with_the_time_away_as_a_gap`, `the_history_holds_one_sample_per_pixel_of_the_decks_keys` | 5 |
+| `live`: `a_spark_key_is_repainted_on_every_sample_even_if_the_value_is_the_same` | 6 |
 
 ## Manual checks
 
 - Frame budget numbers above. ✅ (2026-11-29)
+- `cargo run -p omadeckd --example key-art -- out.png 72`: every display style with this
+  machine's font and theme; the spark's value stays readable over the graph at 72 px. ✅

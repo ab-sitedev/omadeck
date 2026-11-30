@@ -1,0 +1,99 @@
+# Keys for examples/key-art.rs. `progress` and `pressed` here are only read by the example.
+
+[[key]]
+index = 0
+label = "37%"
+progress = 0.37
+[key.source]
+type = "cpu"
+caption = "CPU"
+display = "number"
+
+[[key]]
+index = 1
+label = "37%"
+progress = 0.37
+[key.source]
+type = "cpu"
+caption = "CPU"
+
+[[key]]
+index = 2
+label = "92%"
+[key.source]
+type = "cpu"
+caption = "CPU"
+display = "spark"
+
+[[key]]
+index = 3
+label = "61%"
+progress = 0.61
+[key.source]
+type = "ram"
+caption = "RAM"
+display = "gauge"
+
+[[key]]
+index = 4
+label = "72°C"
+progress = 0.72
+[key.source]
+type = "gpu"
+show = "temp"
+caption = "GPU temp"
+display = "gauge"
+
+[[key]]
+index = 5
+label = "92%"
+[key.source]
+type = "gpu"
+caption = "GPU"
+display = "spark"
+warn = 0.75
+crit = 0.9
+
+[[key]]
+index = 6
+label = "81°C"
+progress = 0.81
+[key.source]
+type = "gpu"
+show = "temp"
+caption = "GPU temp"
+display = "gauge"
+warn = 0.75
+crit = 0.9
+
+[[key]]
+index = 7
+label = "95%"
+progress = 0.95
+[key.source]
+type = "ram"
+caption = "RAM"
+display = "gauge"
+warn = 0.75
+crit = 0.9
+tint_value = true
+
+[[key]]
+index = 8
+label = "88%"
+progress = 0.88
+[key.source]
+type = "cpu"
+caption = "CPU"
+warn = 0.75
+crit = 0.9
+
+[[key]]
+index = 9
+label = "61%"
+progress = 0.61
+pressed = true
+[key.source]
+type = "ram"
+caption = "RAM"
+display = "gauge"

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use elgato_streamdeck::images::convert_image;
 use image::DynamicImage;
+use omadeck_core::art::{KeyArt, LiveView};
 use omadeck_core::config::Style;
 use omadeck_core::device::{self, StreamDeck};
 use omadeck_core::live::{LiveFace, LiveSource};
@@ -26,6 +27,7 @@ fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let style = Style { follow_theme: true, ..Default::default() };
     let mut r = Renderer::new(&style);
+    let mut art = KeyArt::new();
     let cfg = Config::parse(
         "[[key]]\nindex = 0\nlabel = \"CPU\"\n[key.source]\ntype = \"cpu\"\ncaption = \"CPU\"\n\
          [[key]]\nindex = 1\nlabel = \"Terminal\"\nglyph = \"f489\"\n",
@@ -48,10 +50,10 @@ fn main() -> anyhow::Result<()> {
         r.render(Some(&static_key), &style, size, false);
     });
     report("render: live key (glyph + value + caption + bar)", 300, |n| {
-        r.render_live(Some(&live_key), Some((&face(n), &source)), &style, size, false);
+        art.render(&mut r, Some(&live_key), Some(LiveView::new(&face(n), &source)), &style, size, false);
     });
     report("render: live key, pressed", 300, |n| {
-        r.render_live(Some(&live_key), Some((&face(n), &source)), &style, size, true);
+        art.render(&mut r, Some(&live_key), Some(LiveView::new(&face(n), &source)), &style, size, true);
     });
 
     let Some((kind, serial)) = found else {
@@ -66,7 +68,14 @@ fn main() -> anyhow::Result<()> {
     // Realistic faces (what the daemon sends) and a worst case for JPEG: noise.
     let faces: Vec<DynamicImage> = (0..100)
         .map(|n| {
-            DynamicImage::ImageRgba8(r.render_live(Some(&live_key), Some((&face(n), &source)), &style, size, false))
+            DynamicImage::ImageRgba8(art.render(
+                &mut r,
+                Some(&live_key),
+                Some(LiveView::new(&face(n), &source)),
+                &style,
+                size,
+                false,
+            ))
         })
         .collect();
     let noise = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(size, size, |x, y| {

@@ -35,6 +35,13 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo
     reconnect the deck); interval commands aren't re-run while their last result is fresh.
   - Sources run only while a deck is connected, and only for the page it shows.
   - The deck loop wakes when the next live key is due, so `max_fps` up to 15 is really reached.
+- **Key art** (`live-keys` branch; design in `docs/design/key-art.md`):
+  - `display = "number" | "bar" | "spark" | "gauge"` for live keys: a history sparkline (time
+    on the x axis, gaps left empty, fixed 0–1 scale) or a 270° arc gauge.
+  - Changing only how a live key looks (caption, display, max_fps) no longer restarts its
+    source or loses its history.
+  - `examples/frame-budget.rs` measures key-write cost on the attached deck;
+    `examples/key-art.rs` renders every display style to a PNG.
 
 ## Where the fork touches upstream files
 
@@ -42,11 +49,12 @@ Keep this list current; it's what to look at when a rebase conflicts.
 
 | File | Change |
 |------|--------|
-| `crates/omadeck-core/src/lib.rs` | `pub mod live;` |
-| `crates/omadeck-core/src/render.rs` | `pressed`, `icon`, `glyph`, `draw_line` and `solid` are `pub(crate)` (visibility only) |
+| `crates/omadeck-core/src/lib.rs` | `pub mod live;`, `pub mod art;` |
+| `crates/omadeck-core/src/render.rs` | `pressed`, `icon`, `glyph`, `draw_line` and `solid` are `pub(crate)` (visibility only); a `#[cfg(test)] Renderer::bare()` |
 | `crates/omadeckd/src/main.rs` | `mod live; mod sched;`; a `Live` passed to the paint functions; `reconcile` on reload and page change; `set_active` on connect/disconnect; `pump` + `paint_due` each turn; the button read waits `live.wait(…)` instead of a fixed 100 ms; a `pressed` set; live faces in `snapshot` |
-| `crates/omadeckd/Cargo.toml`, `Cargo.lock` | `libc` (already in the lock; used to signal a command's process group) |
+| `crates/omadeckd/Cargo.toml`, `Cargo.lock` | `libc` (already in the lock; used to signal a command's process group); dev-dependency `elgato-streamdeck` (already in the lock; `examples/frame-budget.rs`) |
 
 Fork-only files: `FORK.md`, `CLAUDE.md`, `docs/design/live-keys.md`,
-`crates/omadeck-core/src/live.rs`, `crates/omadeck-core/src/live/`, `crates/omadeckd/src/sched.rs`, `crates/omadeckd/src/live/`,
-`examples/live/`.
+`docs/design/key-art.md`, `crates/omadeck-core/src/live.rs`, `crates/omadeck-core/src/live/`,
+`crates/omadeck-core/src/art.rs`, `crates/omadeck-core/src/art/`, `crates/omadeckd/src/sched.rs`,
+`crates/omadeckd/src/live/`, `crates/omadeckd/examples/`, `examples/live/`.

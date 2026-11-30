@@ -457,6 +457,7 @@ fn connect(hid: &mut HidApi, cfg: &Config, page: Option<&str>, renderer: &mut Re
         serial,
         deck.dev.firmware_version().unwrap_or_default()
     );
+    live.set_key_size(deck.info.key_size);
     live.set_active(true, cfg, page);
     if let Err(e) = paint_all(&deck, cfg, page, renderer, live) {
         log::warn!("initial paint failed: {e}");
@@ -513,9 +514,8 @@ fn write_key(
     i: u8,
     pressed: bool,
 ) -> Result<()> {
-    let img = renderer.render_live(cfg.key(page, i), live.face(i), &cfg.style, d.info.key_size, pressed);
+    let img = live.render(renderer, cfg.key(page, i), &cfg.style, d.info.key_size, i, pressed);
     d.dev.set_button_image(i, image::DynamicImage::ImageRgba8(img))?;
-    live.painted(i, Instant::now());
     Ok(())
 }
 
@@ -525,6 +525,7 @@ fn snapshot(out: &Path, page: Option<&str>) -> Result<()> {
     let keys = cfg.page(page).with_context(|| format!("no page named {}", page.unwrap_or_default()))?;
     let info = device::detect().into_iter().next().unwrap_or_else(DeckInfo::fallback);
     let mut renderer = Renderer::new(&cfg.style);
+    let mut art = omadeck_core::art::KeyArt::new();
     // One sample of each live key, so the picture matches the deck.
     let live: std::collections::HashMap<u8, _> = keys
         .iter()
@@ -538,8 +539,8 @@ fn snapshot(out: &Path, page: Option<&str>) -> Result<()> {
     let (w, h) = (info.cols as u32 * (size + gap) + gap, info.rows as u32 * (size + gap) + gap);
     let mut canvas = image::RgbaImage::from_pixel(w, h, image::Rgba([10, 10, 12, 255]));
     for i in 0..info.key_count() {
-        let lf = live.get(&i).map(|(f, s)| (f, s));
-        let face = renderer.render_live(keys.get(i), lf, &cfg.style, size, false);
+        let lf = live.get(&i).map(|(f, s)| omadeck_core::art::LiveView::new(f, s));
+        let face = art.render(&mut renderer, keys.get(i), lf, &cfg.style, size, false);
         let (r, c) = (i as u32 / info.cols as u32, i as u32 % info.cols as u32);
         image::imageops::overlay(&mut canvas, &face, (gap + c * (size + gap)) as i64, (gap + r * (size + gap)) as i64);
     }

@@ -9,14 +9,9 @@ pub mod clock;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use image::Rgba;
-use image::imageops;
 use serde::Deserialize;
 
-use crate::config::{KeyConfig, Style};
-use crate::paths;
-use crate::render::{Renderer, RgbaImage, solid};
-use crate::theme::Rgb;
+use crate::config::KeyConfig;
 
 /// Repaints per second when a source doesn't say.
 pub const DEFAULT_MAX_FPS: f32 = 4.0;
@@ -33,6 +28,29 @@ pub struct LiveSource {
     pub max_fps: f32,
     /// Small text under the live value, so the key stays identifiable ("CPU", "Austin").
     pub caption: Option<String>,
+    /// How the face is drawn (see `docs/design/key-art.md`). Changing it doesn't restart the
+    /// source.
+    pub look: Look,
+}
+
+/// How a live face is drawn: options that don't change what the source runs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Look {
+    pub display: Display,
+}
+
+/// What a live key draws with its value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Display {
+    /// The value (with picture and caption), never a bar.
+    Number,
+    /// `Number` plus a bar along the bottom edge when the face has `progress`.
+    #[default]
+    Bar,
+    /// A history graph of `progress` filling the key, the value on top.
+    Spark,
+    /// A round arc gauge filled to `progress`, the value in the middle.
+    Gauge,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -113,7 +131,18 @@ impl LiveSource {
             }
             other => SourceKind::Unknown { kind: other.to_string() },
         };
-        Ok(Self { kind, max_fps, caption })
+        let display = choice(
+            t,
+            "display",
+            &[("bar", Display::Bar), ("number", Display::Number), ("spark", Display::Spark), ("gauge", Display::Gauge)],
+        )?;
+        Ok(Self { kind, max_fps, caption, look: Look { display } })
+    }
+
+    /// Whether `other` runs the same thing (and so can keep running, with its history), even
+    /// if it's drawn differently.
+    pub fn same_feed(&self, other: &LiveSource) -> bool {
+        self.kind == other.kind
     }
 
     /// The shortest time between two repaints of the key.
@@ -280,90 +309,6 @@ impl LiveFace {
     }
 }
 
-impl Renderer {
-    /// [`Renderer::render`], with a live face from `source` drawn over the key when there is one.
-    pub fn render_live(
-        &mut self,
-        key: Option<&KeyConfig>,
-        live: Option<(&LiveFace, &LiveSource)>,
-        style: &Style,
-        size: u32,
-        pressed: bool,
-    ) -> RgbaImage {
-        let (Some(key), Some((face, source))) = (key, live) else { return self.render(key, style, size, pressed) };
-        let key = face.apply(key, source.default_glyph());
-        let mut img = match face.caption(source) {
-            Some(caption) => self.render_captioned(&key, caption, style, size),
-            None => self.render(Some(&key), style, size, false),
-        };
-        let bg = self.background(Some(&key), style);
-        if let Some(p) = face.progress {
-            let fg = self.label_color(Some(&key), style, bg);
-            let fill = face.progress_color.as_deref().and_then(Rgb::parse).unwrap_or(if style.follow_theme {
-                self.theme.accent
-            } else {
-                fg
-            });
-            draw_progress(&mut img, p, bg.mix(fg, 0.18), fill);
-        }
-        if pressed { self.pressed(img, bg, size) } else { img }
-    }
-
-    /// Picture, value and a small caption under it. Without a picture the value is drawn large.
-    fn render_captioned(&mut self, key: &KeyConfig, caption: &str, style: &Style, size: u32) -> RgbaImage {
-        let s = size as f32;
-        let bg = self.background(Some(key), style);
-        let fg = self.label_color(Some(key), style, bg);
-        let mut img = solid(size, bg);
-        let value = if key.show_label { key.label.trim() } else { "" };
-        let box_px = (s * 0.46) as u32;
-        let picture = match (key.icon.as_deref(), key.glyph.as_deref().filter(|g| !g.trim().is_empty())) {
-            (Some(p), _) => self.icon(&paths::resolve(p), box_px),
-            (None, Some(g)) => {
-                let color = key.label_color.as_deref().and_then(Rgb::parse).unwrap_or(if style.follow_theme {
-                    self.theme.accent
-                } else {
-                    fg
-                });
-                self.glyph(g, (box_px as f32 * 0.86) as u32, color)
-            }
-            _ => None,
-        };
-        let caption_cy = match &picture {
-            Some(pic) => {
-                let x = (size - pic.width()) / 2;
-                let y = (s * 0.05 + (box_px as f32 - pic.height() as f32) / 2.0).max(0.0) as u32;
-                imageops::overlay(&mut img, pic, x as i64, y as i64);
-                if !value.is_empty() {
-                    self.draw_line(&mut img, value, s * 0.19, s * 0.65, fg, true);
-                }
-                s * 0.85
-            }
-            None => {
-                if !value.is_empty() {
-                    self.draw_line(&mut img, value, s * 0.30, s * 0.42, fg, false);
-                }
-                s * 0.78
-            }
-        };
-        self.draw_line(&mut img, caption, s * 0.13, caption_cy, fg.mix(bg, 0.35), false);
-        img
-    }
-}
-
-/// A bar across the bottom edge: `fill` for the first `progress` of its width, `track` after.
-pub fn draw_progress(img: &mut RgbaImage, progress: f32, track: Rgb, fill: Rgb) {
-    let (w, h) = img.dimensions();
-    let bar = (h / 18).max(3).min(h);
-    let filled = (w as f32 * progress.clamp(0.0, 1.0)).round() as u32;
-    for y in h - bar..h {
-        for x in 0..w {
-            let c = if x < filled { fill } else { track };
-            img.put_pixel(x, y, Rgba([c.0, c.1, c.2, 255]));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,13 +333,23 @@ mod tests {
         let s = source("type = \"cpu\"").unwrap();
         assert_eq!(
             s,
-            LiveSource { kind: SourceKind::Cpu { interval: Duration::from_secs(1) }, max_fps: 4.0, caption: None }
+            LiveSource {
+                kind: SourceKind::Cpu { interval: Duration::from_secs(1) },
+                max_fps: 4.0,
+                caption: None,
+                look: Look::default()
+            }
         );
         assert_eq!(s.min_gap(), Duration::from_millis(250));
         let s = source("type = \"cpu\"\ninterval_ms = 500\nmax_fps = 2").unwrap();
         assert_eq!(
             s,
-            LiveSource { kind: SourceKind::Cpu { interval: Duration::from_millis(500) }, max_fps: 2.0, caption: None }
+            LiveSource {
+                kind: SourceKind::Cpu { interval: Duration::from_millis(500) },
+                max_fps: 2.0,
+                caption: None,
+                look: Look::default()
+            }
         );
     }
 
@@ -487,22 +442,6 @@ mod tests {
     }
 
     #[test]
-    fn a_progress_bar_fills_the_bottom_edge_in_proportion() {
-        let (fill, track, bg) = (Rgb(255, 0, 0), Rgb(0, 0, 255), Rgba([9, 9, 9, 255]));
-        let mut img = RgbaImage::from_pixel(72, 72, bg);
-        draw_progress(&mut img, 0.25, track, fill);
-        let px = |x, y| *img.get_pixel(x, y);
-        let (red, blue) = (Rgba([255, 0, 0, 255]), Rgba([0, 0, 255, 255]));
-        assert_eq!(px(0, 71), red);
-        assert_eq!(px(17, 71), red);
-        assert_eq!(px(18, 71), blue);
-        assert_eq!(px(71, 71), blue);
-        assert_eq!(px(0, 68), red, "the bar is 4 px tall on a 72 px key");
-        assert_eq!(px(0, 67), bg, "nothing above the bar is touched");
-        assert_eq!(px(40, 10), bg);
-    }
-
-    #[test]
     fn a_command_source_parses_with_and_without_an_interval() {
         let s = source("type = \"command\"\ncommand = \" ~/bin/weather.sh \"").unwrap();
         assert_eq!(s.kind, SourceKind::Command { command: "~/bin/weather.sh".into(), interval: None });
@@ -560,6 +499,26 @@ mod tests {
             let e = source(src).unwrap_err().to_string();
             assert!(e.contains(says), "{src}: {e}");
         }
+    }
+
+    #[test]
+    fn a_display_style_is_read_and_checked() {
+        assert_eq!(source("type = \"cpu\"").unwrap().look.display, Display::Bar, "bar is the default");
+        for (word, d) in
+            [("number", Display::Number), ("bar", Display::Bar), ("spark", Display::Spark), ("gauge", Display::Gauge)]
+        {
+            assert_eq!(source(&format!("type = \"cpu\"\ndisplay = \"{word}\"")).unwrap().look.display, d);
+        }
+        let e = source("type = \"cpu\"\ndisplay = \"pie\"").unwrap_err().to_string();
+        assert!(e.contains("`display`") && e.contains("\"spark\""), "{e}");
+    }
+
+    #[test]
+    fn only_what_a_source_runs_decides_whether_it_is_the_same_feed() {
+        let a = source("type = \"cpu\"\ncaption = \"CPU\"").unwrap();
+        let b = source("type = \"cpu\"\ndisplay = \"spark\"\nmax_fps = 9").unwrap();
+        assert!(a.same_feed(&b));
+        assert!(!a.same_feed(&source("type = \"cpu\"\ninterval_ms = 500").unwrap()));
     }
 
     #[test]

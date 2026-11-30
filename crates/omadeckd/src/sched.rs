@@ -14,21 +14,32 @@ pub struct Scheduler {
 #[derive(Debug)]
 struct Slot {
     latest: LiveFace,
-    painted: Option<LiveFace>,
+    /// Bumped when something drawn beside the face changed (a spark's history).
+    rev: u64,
+    painted: Option<(LiveFace, u64)>,
     painted_at: Option<Instant>,
     min_gap: Duration,
 }
 
 impl Scheduler {
     /// A source reported `face` for key `i`, which may be repainted at most once per `min_gap`.
+    #[cfg(test)]
     pub fn offer(&mut self, i: u8, face: LiveFace, min_gap: Duration) {
+        self.offer_rev(i, face, 0, min_gap);
+    }
+
+    /// [`Scheduler::offer`], where `rev` counts changes to what's drawn beside the face (a
+    /// spark's history): a new `rev` needs a repaint even if the face is the same.
+    pub fn offer_rev(&mut self, i: u8, face: LiveFace, rev: u64, min_gap: Duration) {
         let slot = self.keys.entry(i).or_insert_with(|| Slot {
             latest: LiveFace::default(),
+            rev: 0,
             painted: None,
             painted_at: None,
             min_gap,
         });
         slot.latest = face;
+        slot.rev = rev;
         slot.min_gap = min_gap;
     }
 
@@ -40,7 +51,7 @@ impl Scheduler {
     /// Key `i` was just drawn (for any reason) with its current face.
     pub fn painted(&mut self, i: u8, now: Instant) {
         if let Some(s) = self.keys.get_mut(&i) {
-            s.painted = Some(s.latest.clone());
+            s.painted = Some((s.latest.clone(), s.rev));
             s.painted_at = Some(now);
         }
     }
@@ -49,7 +60,7 @@ impl Scheduler {
     pub fn due(&self, now: Instant) -> Vec<u8> {
         self.keys
             .iter()
-            .filter(|(_, s)| s.painted.as_ref() != Some(&s.latest))
+            .filter(|(_, s)| s.changed())
             .filter(|(_, s)| s.painted_at.is_none_or(|t| now.saturating_duration_since(t) >= s.min_gap))
             .map(|(i, _)| *i)
             .collect()
@@ -65,7 +76,7 @@ impl Scheduler {
         self.keys
             .values()
             .map(|s| match s.painted_at {
-                Some(t) if s.painted.as_ref() != Some(&s.latest) => (t + s.min_gap).saturating_duration_since(now),
+                Some(t) if s.changed() => (t + s.min_gap).saturating_duration_since(now),
                 None => Duration::ZERO,
                 Some(_) => s.min_gap / 2,
             })
@@ -75,6 +86,12 @@ impl Scheduler {
     /// Forget keys for which `keep` is false (their source stopped).
     pub fn retain(&mut self, mut keep: impl FnMut(u8) -> bool) {
         self.keys.retain(|i, _| keep(*i));
+    }
+}
+
+impl Slot {
+    fn changed(&self) -> bool {
+        self.painted.as_ref().is_none_or(|(f, rev)| *f != self.latest || *rev != self.rev)
     }
 }
 
@@ -235,6 +252,18 @@ mod tests {
         s.offer(1, text("2"), GAP);
         s.offer(2, text("2"), ms(1000));
         assert_eq!(s.wait(t0 + ms(200), TICK), ms(50));
+    }
+
+    #[test]
+    fn a_moved_graph_is_repainted_even_if_the_face_is_the_same() {
+        let mut s = Scheduler::default();
+        let t0 = Instant::now();
+        s.offer_rev(3, text("3%"), 1, GAP);
+        s.painted(3, t0);
+        s.offer_rev(3, text("3%"), 1, GAP);
+        assert!(s.due(t0 + GAP).is_empty());
+        s.offer_rev(3, text("3%"), 2, GAP);
+        assert_eq!(s.due(t0 + GAP), vec![3]);
     }
 
     #[test]

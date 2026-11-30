@@ -46,6 +46,19 @@ impl Renderer {
         r
     }
 
+    /// A renderer that doesn't look at the machine's fonts or Omarchy theme (for tests).
+    #[cfg(test)]
+    pub(crate) fn bare() -> Self {
+        Self {
+            font: None,
+            font_pattern: None,
+            fonts_stamp: None,
+            fallbacks: HashMap::new(),
+            theme: Theme::default(),
+            icons: HashMap::new(),
+        }
+    }
+
     /// Re-resolve the font if the style asks for a different one.
     pub fn update_style(&mut self, style: &Style) {
         if self.font.is_none() || self.font_pattern != style.font {
