@@ -4,7 +4,10 @@ mod app;
 mod apps;
 mod bar;
 mod editor;
+mod live_edit;
+mod live_preview;
 mod media;
+mod presets;
 mod starter;
 
 use adw::prelude::*;

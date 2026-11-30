@@ -109,6 +109,9 @@ pub fn build(app: &Rc<App>, i: u8) -> gtk::Widget {
     look.add(&color_row(app, i, "Label colour", fg, key.label_color.is_some(), |k, c| k.label_color = c));
     page.add(&look);
 
+    // Fork: live keys (docs/design/live-editor.md).
+    crate::live_edit::add(app, i, &key, &page);
+
     page.upcast()
 }
 

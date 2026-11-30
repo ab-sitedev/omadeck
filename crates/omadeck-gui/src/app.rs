@@ -12,7 +12,7 @@ use omadeck_core::ipc::{self, Command as DaemonCommand, Event};
 use omadeck_core::paths::FileStamp;
 use omadeck_core::{Action, Config, DeckInfo, HOME, KeyConfig, Keys, Page, Renderer, device, paths};
 
-use crate::{bar, editor, media};
+use crate::{bar, editor, live_preview, media};
 
 /// Previews are rendered larger than displayed so they stay crisp on HiDPI screens.
 const PREVIEW_PX: u32 = 192;
@@ -76,6 +76,8 @@ pub struct App {
     stamp: Cell<Option<FileStamp>>,
     /// Why config.toml couldn't be parsed. Saving is off until it's fixed.
     locked: RefCell<Option<String>>,
+    /// Fork: live faces from the daemon (`docs/design/live-editor.md`).
+    pub previews: RefCell<live_preview::Previews>,
 }
 
 impl App {
@@ -257,6 +259,7 @@ impl App {
             disk: RefCell::new(disk),
             stamp: Cell::new(FileStamp::of(&file)),
             locked: RefCell::new(locked),
+            previews: RefCell::default(),
         });
 
         app.settings_btn.set_popover(Some(&app.settings_popover()));
@@ -415,7 +418,14 @@ impl App {
         let Some((button, image)) = keys.get(i as usize) else { return };
         let cfg = self.config.borrow();
         let key = cfg.key(self.page.borrow().as_deref(), i);
-        let face = self.renderer.borrow_mut().render(key, &cfg.style, PREVIEW_PX, false);
+        let page = self.page.borrow();
+        let face = self.previews.borrow_mut().render(
+            &mut self.renderer.borrow_mut(),
+            page.as_deref(),
+            key,
+            &cfg.style,
+            PREVIEW_PX,
+        );
         image.set_paintable(Some(&media::texture(face)));
         let tip = match key.filter(|k| !k.is_blank()) {
             Some(k) if !k.label.is_empty() => format!("{} — {}", k.label, k.action.summary()),
@@ -695,6 +705,7 @@ impl App {
             self.sync_page_list();
             self.select(None);
             self.refresh_all();
+            live_preview::watch(self);
         }
         if tell_daemon {
             self.send(DaemonCommand::ShowPage { page });
@@ -849,7 +860,7 @@ impl App {
         self.show_page(Some(name), true);
     }
 
-    fn send(&self, cmd: DaemonCommand) {
+    pub(crate) fn send(&self, cmd: DaemonCommand) {
         if let Some(sender) = self.daemon.borrow_mut().as_mut()
             && let Err(e) = sender.send(&cmd)
         {
@@ -874,7 +885,7 @@ impl App {
         });
     }
 
-    fn toast_undo(self: &Rc<Self>, msg: &str, undo: impl Fn(&Rc<Self>) + 'static) {
+    pub(crate) fn toast_undo(self: &Rc<Self>, msg: &str, undo: impl Fn(&Rc<Self>) + 'static) {
         let t = adw::Toast::builder().title(glib::markup_escape_text(msg)).button_label("Undo").timeout(10).build();
         let weak = Rc::downgrade(self);
         t.connect_button_clicked(move |_| {
@@ -1178,12 +1189,14 @@ impl App {
                 *self.daemon.borrow_mut() = Some(sender);
                 self.daemon_up.set(true);
                 self.banner.set_revealed(false);
+                live_preview::watch(self);
             }
             Msg::DaemonDown => {
                 self.daemon.borrow_mut().take();
                 self.daemon_up.set(false);
                 self.connected.set(false);
                 self.banner.set_revealed(true);
+                live_preview::forget(self);
             }
             Msg::Event(Event::Connected { deck }) => {
                 self.connected.set(true);
@@ -1200,6 +1213,7 @@ impl App {
             Msg::Event(Event::Disconnected) => {
                 self.connected.set(false);
                 self.cant_open.borrow_mut().take();
+                live_preview::forget(self);
             }
             Msg::Event(Event::CantOpen { model }) => {
                 self.connected.set(false);
@@ -1224,6 +1238,7 @@ impl App {
             Msg::Event(Event::ActionFailed { index, message }) => {
                 self.toast(&format!("Key {}: {message}", index + 1));
             }
+            Msg::Event(Event::KeyFace(f)) => live_preview::received(self, *f),
         }
         self.update_title();
     }
