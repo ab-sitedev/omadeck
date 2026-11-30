@@ -65,6 +65,30 @@ impl Previews {
         Some((&f.face, source, h.as_ref()))
     }
 
+    /// `key` as it looks in `state` (and nothing else from its source): the state groups'
+    /// thumbnails. `None` if the key's live settings don't parse.
+    pub fn render_state(
+        &mut self,
+        r: &mut Renderer,
+        key: &KeyConfig,
+        style: &Style,
+        size: u32,
+        state: &str,
+    ) -> Option<RgbaImage> {
+        let source = LiveSource::of(key)?.ok()?;
+        let face = LiveFace { state: Some(state.to_string()), ..Default::default() };
+        self.follow_theme(r);
+        Some(self.art.render(r, Some(key), Some(feed::view(&face, &source, None)), style, size, false))
+    }
+
+    fn follow_theme(&mut self, r: &Renderer) {
+        if self.theme.as_deref() != Some(r.theme.name.as_str()) {
+            self.theme = Some(r.theme.name.clone());
+            self.art.load_theme();
+            self.art.refresh();
+        }
+    }
+
     /// Draw key `i` of `page`: with its live face when it has one that fits, else exactly as
     /// upstream draws it.
     pub fn render(
@@ -79,14 +103,18 @@ impl Previews {
         let Some((face, source, history)) = found else {
             return r.render(key, style, size, false);
         };
-        if self.theme.as_deref() != Some(r.theme.name.as_str()) {
-            self.theme = Some(r.theme.name.clone());
-            self.art.load_theme();
-            self.art.refresh();
-        }
+        self.follow_theme(r);
         let view = feed::view(&face, &source, history.as_ref());
         self.art.render(r, key, Some(view), style, size, false)
     }
+}
+
+/// A thumbnail of key `i` in `state`, as a texture.
+pub fn state_thumbnail(app: &App, i: u8, state: &str) -> Option<gtk::gdk::Texture> {
+    let key = app.key(i)?;
+    let style = app.config.borrow().style.clone();
+    let img = app.previews.borrow_mut().render_state(&mut app.renderer.borrow_mut(), &key, &style, 96, state)?;
+    Some(crate::media::texture(img))
 }
 
 /// Ask the daemon for the faces of the page the app shows.

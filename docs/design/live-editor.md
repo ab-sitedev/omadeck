@@ -31,7 +31,7 @@ In the key editor, under Appearance:
 - **State “NAME”** (a group per state, when there's a source). Header: remove. Rows: *Name*,
   *Symbol* (glyph), *Icon*, *Label*, *Background* and *Label colour* chosen from **Key's own**
   and the theme's colour names (*Accent*, *Foreground*, *Background*, *Muted*, *Warning*,
-  *Error*). A `#rrggbb` written by hand is listed as *Custom (#rrggbb)* and kept. An **Add
+  *Error*), and a thumbnail of the key in that state. A `#rrggbb` written by hand is listed as *Custom (#rrggbb)* and kept. An **Add
   state** button below adds `on`, then `off`, then `state 3`, ….
 - If the key's live settings don't parse (a hand-edited mistake), the Live group says why at
   the top; the deck draws the key as configured until it's fixed.
@@ -183,18 +183,67 @@ caption, thresholds, states) shows at once, before the daemon has even reloaded.
 - **Natural order applies to every source and state table on save** (rule 12), not just the ones
   the form wrote. It needed two one-line hooks in upstream files (`Cargo.toml`, `config.rs`).
 - **The weather preset keeps `WEATHER_UNITS=u`** (°F), as in the config it reproduces.
+- **Each state group shows a thumbnail** of the key in that state, drawn by the same renderer
+  and redrawn as the state is edited (not in the brief): a glyph code like `f075f` says
+  little on its own.
+- **The preset menu's items are buttons**, not list rows: a GTK list row has no accessible
+  action, so a screen reader (or a test over AT-SPI) couldn't pick one.
 
 ## Tests
 
 | Test | Rule |
 |------|------|
-| core `live/form`: … | 1–6, 12 |
-| core `live/preset`: … | 7 |
-| core `live/feed`: … | 8, 11 |
-| `hub`: … | 9, 10 |
-| `live` (daemon): … | 9 |
-| gui `live_preview`: … | 11 |
+| core `live/form`: `each_type_offers_only_its_own_options_with_the_daemons_defaults`, `choosing_a_type_writes_only_the_type`, `a_command_source_starts_valid` | 1 |
+| core `live/form`: `a_setting_is_written_in_its_natural_place_and_nothing_else_is_added`, `a_newer_omadecks_source_type_is_shown_and_kept`, `settings_a_state_does_not_know_are_kept`, `changing_the_type_keeps_the_look_and_drops_the_old_types_options` | 2 |
+| core `live/form`: `an_invalid_value_is_refused_and_nothing_is_written`, `a_key_that_was_already_broken_can_still_be_edited_without_making_it_worse`, `a_state_colour_is_a_theme_name_or_hex_and_anything_else_is_refused` | 3 |
+| core `live/form`: `editing_any_look_setting_keeps_the_same_feed` | 5 |
+| core `live/form`: `none_removes_the_live_settings_and_undo_puts_them_back`, `states_are_added_named_renamed_and_removed_in_place` | 6, states |
+| core `live/form`: `saving_writes_live_tables_in_natural_order_and_they_read_back_the_same` | 12 |
+| core `live/preset`: `every_preset_reproduces_the_key_it_was_made_from` (against `fixtures/live-keys.toml`, the hand-written keys), `every_preset_round_trips_through_a_save`, `a_preset_keeps_the_keys_action_when_it_has_none_of_its_own` | 7 |
+| core `live/preset`: `a_preset_copies_its_scripts_only_if_they_are_missing`, `every_script_a_preset_names_is_shipped` | 7, scripts |
+| core `live/preset`: `gpu_temperature_thresholds_come_from_its_limits` | GPU thresholds |
+| core `live/feed`: `a_face_and_its_history_cross_the_socket_exactly`, `a_gap_in_the_history_stays_a_gap`, `a_preview_is_drawn_exactly_as_the_daemon_draws_the_key` | 8 |
+| core `live/feed`: `a_face_only_fits_a_key_whose_source_runs_the_same_thing`, `an_older_app_skips_a_face_it_does_not_know` | 11, compatibility |
+| `hub/faces`: `faces_go_only_to_windows_watching_that_page`, `asking_for_faces_also_reaches_the_daemon` | 9 |
+| `hub/faces`: `a_window_watching_faces_that_falls_behind_is_disconnected` | 10 |
+| `live/feed`: `a_window_gets_at_most_four_faces_a_key_a_second_and_the_latest_wins`, `a_window_that_asks_gets_every_current_face_at_once`, `faces_of_a_page_that_is_left_are_not_sent` | 9 |
+| `live/feed`: `a_face_carries_the_keys_history_and_its_source_table`, `a_key_without_progress_sends_no_history` | 8, 11 |
+| gui `live_preview`: `a_face_is_drawn_with_the_apps_own_look_and_the_daemons_history`, `a_face_for_another_page_is_not_kept`, `a_face_from_another_source_is_not_drawn`, `showing_another_page_drops_the_old_pages_faces` | 9, 11 |
+| gui `live_edit`: `every_show_and_display_word_the_daemon_takes_has_a_title`, `the_colour_choices_are_the_keys_own_and_every_theme_name` | 1 |
 
 ## Manual checks
 
-(to do)
+Run on a Stream Deck MK.2 (2026-11-30), theme Starship. While iterating, the dev daemon and the
+app ran against a scratch copy of the config (`XDG_CONFIG_HOME`), the app on its own session
+bus with an accessibility bus, driven over AT-SPI (clicks, text, switches, the editor's
+scroll bar) and checked with `grim` screenshots.
+
+- **Faces on the socket** ✅: a client sending `show_page Stats` + `watch_faces Stats` got every
+  live key's face within the first second, each with its history (`cap` 72) and source table;
+  the CPU key once a second (its sample rate).
+- **Throttle on the hardware** ✅: a command printing ~20 lines a second with `max_fps = 15`.
+  Over 4 s a watching window got 3.8 faces a second (shortest gap 266 ms) while the deck
+  repainted that key 77 times in about 5 s.
+- **Previews match the deck, pixel for pixel** ✅: `cargo run -p omadeckd --example
+  preview-check -- Stats` watches the faces as the app does, asks the daemon for a snapshot, and
+  draws each key from the faces with the app's path (`fits` → `feed::view` → `KeyArt`). All 15
+  Stats keys identical (live CPU, GPU and RAM graphs and gauges, weather, clock), and all 15
+  Home keys (mute and night light state keys). A key's few alpha-254 pixels (upstream's glyph
+  blending) are flattened onto the snapshot's canvas the same way before comparing. The GIF
+  key matches only when the deck is on its first frame: the app doesn't animate (as upstream).
+- **The app shows live previews** ✅: Stats in the app shows the CPU and GPU sparklines filling,
+  the GPU temperature and RAM gauges, the weather and the time, updating; Home's mute key
+  shows its live state's face (the speaker for `off`), not the configured crossed-out one.
+- **The Live section** ✅: GPU temp shows only gpu options (Show, GPU, Sample every), its
+  thresholds in °C (80, 92); the mute key shows Command, the schedule switch, and its `on`
+  and `off` state groups with theme colour names and a thumbnail of the key in each state.
+- **Typing doesn't apply** ✅: text set in the weather key's Command left config.toml
+  unchanged (same checksum).
+- **A look change doesn't restart the source** ✅: the CPU key's caption (applied per keystroke)
+  and `tint_value` were saved and reloaded by the daemon with no "live source stopped" or
+  "live, …" lines for that key.
+- **Presets through the app reproduce the keys** ✅: on a page made with the app's New page
+  dialog, each of the eight presets picked from Add live key… at the index of the key it was
+  made from. The page's keys parse to exactly the same TOML as the hand-written Stats keys 1–6
+  and Home keys 10 and 11 (`warn = 0.8`, `crit = 0.92` from this GPU's `nvidia-smi`). With the
+  scripts deleted first, the toasts said which were copied, and the copies are executable.

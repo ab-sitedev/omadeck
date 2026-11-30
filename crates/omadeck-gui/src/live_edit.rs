@@ -242,7 +242,7 @@ fn kind_rows(app: &Rc<App>, i: u8, key: &KeyConfig, kind: Kind, group: &adw::Pre
             Field::Gpu => {
                 let row = adw::SpinRow::with_range(0.0, 15.0, 1.0);
                 row.set_title("GPU");
-                row.set_subtitle("Which NVIDIA GPU, counting from 0, as nvidia-smi lists them");
+                row.set_subtitle("Counting from 0, as nvidia-smi lists them");
                 row.set_value(int(key, Field::Gpu).unwrap_or(0) as f64);
                 let a = app.clone();
                 row.connect_value_notify(move |r| {
@@ -445,7 +445,15 @@ fn colour_options() -> Vec<(Option<&'static str>, String)> {
         .collect()
 }
 
-fn colour_row(app: &Rc<App>, i: u8, key: &KeyConfig, name: &str, field: StateField, title: &str) -> adw::ComboRow {
+fn colour_row(
+    app: &Rc<App>,
+    i: u8,
+    key: &KeyConfig,
+    name: &str,
+    field: StateField,
+    title: &str,
+    redraw: Rc<dyn Fn()>,
+) -> adw::ComboRow {
     let current = form::state_get(key, name, field);
     let mut options: Vec<(Option<String>, String)> =
         colour_options().into_iter().map(|(w, t)| (w.map(str::to_string), t)).collect();
@@ -469,12 +477,20 @@ fn colour_row(app: &Rc<App>, i: u8, key: &KeyConfig, name: &str, field: StateFie
         if let Err(e) = change(&a, i, |k| form::set_state(k, &name, field, v.as_deref())) {
             a.toast(&format!("Not saved: {e}"));
         }
+        redraw();
     });
     row
 }
 
 fn state_group(app: &Rc<App>, i: u8, key: &KeyConfig, name: &str) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder().title(format!("State “{name}”")).build();
+    // The key as it looks in this state, redrawn after each change to it.
+    let thumb = gtk::Image::builder().pixel_size(48).css_classes(["icon-preview"]).build();
+    let redraw: Rc<dyn Fn()> = {
+        let (a, n, t) = (app.clone(), name.to_string(), thumb.clone());
+        Rc::new(move || t.set_paintable(crate::live_preview::state_thumbnail(&a, i, &n).as_ref()))
+    };
+    redraw();
     let remove = gtk::Button::builder()
         .icon_name("user-trash-symbolic")
         .tooltip_text("Remove this state")
@@ -498,7 +514,10 @@ fn state_group(app: &Rc<App>, i: u8, key: &KeyConfig, name: &str) -> adw::Prefer
             app.rebuild_editor();
         });
     });
-    group.set_header_suffix(Some(&remove));
+    let header = gtk::Box::builder().spacing(12).valign(gtk::Align::Center).build();
+    header.append(&thumb);
+    header.append(&remove);
+    group.set_header_suffix(Some(&header));
 
     let (a, n) = (app.clone(), name.to_string());
     applied_entry(&group, "Name", name, move |t| {
@@ -514,10 +533,11 @@ fn state_group(app: &Rc<App>, i: u8, key: &KeyConfig, name: &str) -> adw::Prefer
         .title("Symbol (Nerd Font glyph or its code, like f075f)")
         .text(form::state_get(key, name, StateField::Glyph).unwrap_or(""))
         .build();
-    let (a, n) = (app.clone(), name.to_string());
+    let (a, n, r) = (app.clone(), name.to_string(), redraw.clone());
     glyph.connect_changed(move |e| {
         let t = e.text().to_string();
         let _ = change(&a, i, |k| form::set_state(k, &n, StateField::Glyph, Some(&t)));
+        r();
     });
     group.add(&glyph);
 
@@ -527,15 +547,16 @@ fn state_group(app: &Rc<App>, i: u8, key: &KeyConfig, name: &str) -> adw::Prefer
         .title("Label")
         .text(form::state_get(key, name, StateField::Label).unwrap_or(""))
         .build();
-    let (a, n) = (app.clone(), name.to_string());
+    let (a, n, r) = (app.clone(), name.to_string(), redraw.clone());
     label.connect_changed(move |e| {
         let t = e.text().to_string();
         let _ = change(&a, i, |k| form::set_state(k, &n, StateField::Label, Some(&t)));
+        r();
     });
     group.add(&label);
 
-    group.add(&colour_row(app, i, key, name, StateField::Background, "Background"));
-    group.add(&colour_row(app, i, key, name, StateField::LabelColor, "Label colour"));
+    group.add(&colour_row(app, i, key, name, StateField::Background, "Background", redraw.clone()));
+    group.add(&colour_row(app, i, key, name, StateField::LabelColor, "Label colour", redraw));
     group
 }
 

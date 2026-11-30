@@ -12,27 +12,30 @@ use omadeck_core::{KeyConfig, paths};
 use crate::app::App;
 
 pub fn menu_button(app: &Rc<App>, i: u8) -> gtk::MenuButton {
-    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
-    for p in &PRESETS {
-        let row = adw::ActionRow::builder().title(p.title).subtitle(p.subtitle).activatable(true).build();
-        list.append(&row);
-    }
+    // Buttons rather than list rows: each can be clicked from the keyboard and by assistive
+    // technology (a GTK list row has no accessible action).
+    let list = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).build();
     let popover = gtk::Popover::builder().child(&list).build();
-    let button = gtk::MenuButton::builder()
+    for p in &PRESETS {
+        let text = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).build();
+        text.append(&gtk::Label::builder().label(p.title).xalign(0.0).css_classes(["heading"]).build());
+        text.append(&gtk::Label::builder().label(p.subtitle).xalign(0.0).css_classes(["dim-label", "caption"]).build());
+        let button = gtk::Button::builder().child(&text).css_classes(["flat"]).build();
+        button.update_property(&[gtk::accessible::Property::Label(p.title)]);
+        let (a, pop) = (app.clone(), popover.clone());
+        button.connect_clicked(move |_| {
+            pop.popdown();
+            apply(&a, i, p);
+        });
+        list.append(&button);
+    }
+    gtk::MenuButton::builder()
         .label("Add live key…")
         .tooltip_text("Fill this key from a preset")
         .valign(gtk::Align::Center)
         .popover(&popover)
         .css_classes(["flat"])
-        .build();
-    let a = app.clone();
-    list.connect_row_activated(move |_, row| {
-        popover.popdown();
-        if let Some(p) = PRESETS.get(row.index() as usize) {
-            apply(&a, i, p);
-        }
-    });
-    button
+        .build()
 }
 
 fn apply(app: &Rc<App>, i: u8, p: &'static Preset) {
@@ -63,7 +66,7 @@ fn finish(app: &Rc<App>, i: u8, p: &'static Preset, thresholds: (f64, f64), note
     if !app.edit_ref(&at, |k| p.apply(k, thresholds)) {
         return;
     }
-    let mut msg = format!("Key {} is now a {}", i + 1, p.title.to_lowercase());
+    let mut msg = format!("Key {}: {}", i + 1, p.title);
     let dir = paths::config_dir().join("live");
     match p.install_scripts(&dir) {
         Ok(copied) if !copied.is_empty() => {

@@ -69,6 +69,26 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo
     1 s; it has no events), and `examples/live/mute-toggle.sh`, a Mute action that unmutes
     both sinks the watcher looks at when either is muted.
 
+- **Live editor** (`live-keys` branch; design in `docs/design/live-editor.md`): live keys are
+  edited in the app, not by hand.
+  - A **Live** section in the key editor: the source (CPU, memory, NVIDIA GPU, clock, command)
+    with only its own options, the look (display, caption, warning and error colours,
+    `tint_value`, repaints per second) and a group per state (glyph, icon, label, and colours
+    by theme name), with a thumbnail of the key in each state. Defaults and limits come from
+    the daemon's parser; every edit is checked with it, and an invalid value is shown inline
+    and never written. Command, Format and a state's Name apply on Enter or focus-out.
+    Source "None" removes the live settings, with Undo.
+  - **Add live key…**: CPU and GPU sparklines, GPU temperature and RAM gauges, clock, weather,
+    mute and night light toggles, each the key as configured by hand. The GPU temperature
+    gauge's warning and error colours come from `nvidia-smi -q -d TEMPERATURE`; a preset copies
+    the scripts it runs into `~/.config/omadeck/live/` if they aren't there.
+  - **Live previews**: the app's deck shows live keys as the deck does (values, graphs,
+    gauges, state faces), drawn by the same `KeyArt` from faces the daemon sends on the event
+    socket to windows that ask (`watch_faces`), at most 4 per key per second.
+  - Saving writes `[key.source]` and `[key.states.*]` settings in a natural order (`type`
+    first) instead of alphabetically.
+  - `examples/preview-check.rs` compares the previews with `omadeckd snapshot`, pixel by pixel.
+
 ## Where the fork touches upstream files
 
 Keep this list current; it's what to look at when a rebase conflicts.
@@ -77,13 +97,21 @@ Keep this list current; it's what to look at when a rebase conflicts.
 |------|--------|
 | `crates/omadeck-core/src/lib.rs` | `pub mod live;`, `pub mod art;` |
 | `crates/omadeck-core/src/render.rs` | `pressed`, `icon`, `glyph`, `draw_line`, `draw_block` and `solid` are `pub(crate)` (visibility only); a `#[cfg(test)] Renderer::bare()` |
-| `crates/omadeck-core/src/ipc.rs` | `Command::Snapshot { path, page }` (older daemons skip it) |
-| `crates/omadeckd/src/main.rs` | `mod anim; mod live; mod sched; mod shot;`; the `Snapshot` command; `snapshot` asks the daemon first and lays keys out with `shot::compose`; `set_deck` on connect; debug logs of press-to-paint latency and live-repaint time; a `Live` passed to the paint functions; `fire` takes a `then` from `live.after(i, …)` for press, missed-release and release actions; `reconcile` on reload and page change; `set_active` on connect/disconnect; `pump` + `paint_due` each turn; the button read waits `live.wait(…)` instead of a fixed 100 ms; a `pressed` set; live faces in `snapshot` |
+| `crates/omadeck-core/src/ipc.rs` | `Command::Snapshot { path, page }` and `Command::WatchFaces { page }` (older daemons skip them); `Event::KeyFace(Box<KeyFace>)` (sent only to windows that ask) |
+| `crates/omadeck-core/src/config.rs` | `save_to` calls `live::form::tidy_config` (natural order for live tables) |
+| `Cargo.toml` | toml's `preserve_order` feature (indexmap was already in the lock), so tables can be written in order |
+| `crates/omadeckd/src/hub.rs` | `mod faces;`; `Client` has a `faces` watch, passed to `Client::open` and set by the reader thread (`faces::note`); the test helpers `socket` and `wait_for_clients` are `pub(super)` |
+| `crates/omadeck-gui/src/app.rs` | a `previews` field; `refresh_key` draws through it; `live_preview::watch` on connect and page change, `forget` when the daemon or deck goes away, `received` for `KeyFace`; `send` and `toast_undo` are `pub(crate)` |
+| `crates/omadeck-gui/src/editor.rs` | one call, `live_edit::add`, after Appearance |
+| `crates/omadeck-gui/src/main.rs` | `mod live_edit; mod live_preview; mod presets;` |
+| `crates/omadeckd/src/main.rs` | `mod anim; mod live; mod sched; mod shot;`; the `Snapshot` command; the `WatchFaces` command calls `live.resend_faces()`, and `live::feed::publish` runs each turn; `snapshot` asks the daemon first and lays keys out with `shot::compose`; `set_deck` on connect; debug logs of press-to-paint latency and live-repaint time; a `Live` passed to the paint functions; `fire` takes a `then` from `live.after(i, …)` for press, missed-release and release actions; `reconcile` on reload and page change; `set_active` on connect/disconnect; `pump` + `paint_due` each turn; the button read waits `live.wait(…)` instead of a fixed 100 ms; a `pressed` set; live faces in `snapshot` |
 | `crates/omadeck-core/src/action.rs` | `mod then; pub use then::{Done, run_then};`; `spawn` takes `then::take()` after starting the child and calls it when the child exits |
 | `crates/omadeckd/src/worker.rs` | a job carries an optional `action::Done` (`Worker::run_then`), run with `action::run_then` |
 | `crates/omadeckd/Cargo.toml`, `Cargo.lock` | `libc` (already in the lock; used to signal a command's process group); dev-dependency `elgato-streamdeck` (already in the lock; `examples/frame-budget.rs`) |
 
-Fork-only files: `FORK.md`, `CLAUDE.md`, `docs/design/live-keys.md`,
+Fork-only files: `FORK.md`, `CLAUDE.md`, `docs/design/live-keys.md`, `docs/design/live-editor.md`,
+`crates/omadeck-gui/src/live_edit.rs`, `crates/omadeck-gui/src/live_preview.rs`, `crates/omadeck-gui/src/presets.rs`,
+`crates/omadeckd/src/hub/`,
 `docs/design/key-art.md`, `docs/design/state-keys.md`, `crates/omadeck-core/src/action/`, `crates/omadeck-core/src/live.rs`, `crates/omadeck-core/src/live/`,
 `crates/omadeck-core/src/art.rs`, `crates/omadeck-core/src/art/`, `crates/omadeckd/src/sched.rs`, `crates/omadeckd/src/anim.rs`,
 `crates/omadeckd/src/shot.rs`, `crates/omadeckd/src/live/`, `crates/omadeckd/examples/`, `examples/live/`.
