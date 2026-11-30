@@ -23,10 +23,11 @@ use std::time::Duration;
 use image::imageops;
 
 use crate::config::{KeyConfig, Style};
+use crate::live::state::Role;
 use crate::live::{Display, LiveFace, LiveSource};
 use crate::paths::{self, FileStamp};
 use crate::render::{Renderer, RgbaImage, solid};
-use crate::theme::Rgb;
+use crate::theme::{Rgb, Theme};
 
 use gif::Frames;
 
@@ -229,7 +230,11 @@ impl KeyArt {
             return (r.render(Some(key), style, size, pressed), Next::Still);
         }
         let drawn: Cow<KeyConfig> = match live {
-            Some(v) => Cow::Owned(v.face.apply(key, v.source.default_glyph())),
+            Some(v) => {
+                // A state key: the face for its state first, then the rest of the live face.
+                let stated = v.source.states.get(v.face.state.as_deref()).map(|s| s.applied(key, self.roles(r, style)));
+                Cow::Owned(v.face.apply(stated.as_ref().unwrap_or(key), v.source.default_glyph()))
+            }
             None => Cow::Borrowed(key),
         };
         let caption = live.and_then(|v| v.face.caption(v.source));
@@ -404,6 +409,23 @@ impl KeyArt {
             _ => fg,
         };
         Paint { bg, fg, track: bg.mix(fg, 0.18), normal, value, picture: themed(key.label_color.as_deref()) }
+    }
+
+    /// The colours a state table can name, from the theme (or the default theme's, when the
+    /// style doesn't follow it).
+    fn roles(&self, r: &Renderer, style: &Style) -> impl Fn(Role) -> Rgb {
+        let (theme, alerts) = match style.follow_theme {
+            true => (r.theme.clone(), self.alerts.clone()),
+            false => (Theme::default(), Alerts::default()),
+        };
+        move |role| match role {
+            Role::Accent => theme.accent,
+            Role::Foreground => theme.foreground,
+            Role::Background => theme.background,
+            Role::Muted => theme.muted,
+            Role::Warning => alerts.warn(theme.accent),
+            Role::Error => alerts.crit(),
+        }
     }
 
     /// `normal`, or the warning or error colour if `p` is past a threshold. A theme's colours
@@ -997,5 +1019,72 @@ mod tests {
         let img = art.render(&mut r, Some(&k), Some(LiveView::new(&f, &s)), &themed(), 72, false);
         assert_eq!(px(&img, 36, 20), Rgb(0, 0, 200), "the new icon is drawn");
         let _ = std::fs::remove_file(&icon);
+    }
+
+    const STATE_KEY: &str = "[[key]]\nindex = 10\nglyph = \"f075f\"\n[key.source]\ntype = \"command\"\n\
+                             command = \"live/mute-watch.sh\"\n[key.states.on]\nglyph = \"f075f\"\n\
+                             background = \"error\"\n[key.states.off]\nglyph = \"f057e\"\n";
+
+    fn state_key() -> KeyConfig {
+        Config::parse(STATE_KEY).unwrap().keys.get(10).unwrap().clone()
+    }
+
+    fn in_state(state: Option<&str>) -> LiveFace {
+        LiveFace { state: state.map(str::to_string), ..Default::default() }
+    }
+
+    #[test]
+    fn a_state_key_is_drawn_as_upstream_draws_the_key_in_that_state() {
+        let k = state_key();
+        let s = source_of(&k);
+        let mut r = Renderer::bare();
+        let mut art = themed_art();
+        for state in ["on", "off"] {
+            let f = in_state(Some(state));
+            let ours = art.render(&mut r, Some(&k), Some(LiveView::new(&f, &s)), &themed(), 72, false);
+            let stated = s.states.get(Some(state)).unwrap().applied(&k, art.roles(&r, &themed()));
+            assert!(ours == r.render(Some(&stated), &themed(), 72, false), "{state}");
+        }
+        let f = in_state(Some("on"));
+        let on = art.render(&mut r, Some(&k), Some(LiveView::new(&f, &s)), &themed(), 72, false);
+        assert_eq!(px(&on, 1, 1), RED, "muted is drawn on the theme's red");
+    }
+
+    #[test]
+    fn an_unknown_or_missing_state_draws_the_key_as_configured() {
+        let k = state_key();
+        let s = source_of(&k);
+        let mut r = Renderer::bare();
+        let configured = r.render(Some(&k), &themed(), 72, false);
+        for f in [in_state(Some("unknown")), in_state(None)] {
+            let img = themed_art().render(&mut r, Some(&k), Some(LiveView::new(&f, &s)), &themed(), 72, false);
+            assert!(img == configured, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_live_face_is_drawn_over_its_state() {
+        let k = state_key();
+        let s = source_of(&k);
+        let mut r = Renderer::bare();
+        let f = LiveFace { state: Some("on".into()), text: Some("42%".into()), ..Default::default() };
+        let img = themed_art().render(&mut r, Some(&k), Some(LiveView::new(&f, &s)), &themed(), 72, false);
+        let on =
+            themed_art().render(&mut r, Some(&k), Some(LiveView::new(&in_state(Some("on")), &s)), &themed(), 72, false);
+        assert_eq!(px(&img, 1, 1), RED, "still the on state's background");
+        assert!(img != on, "with the text drawn on it");
+    }
+
+    #[test]
+    fn state_colours_follow_the_theme_or_its_absence() {
+        let k = state_key();
+        let s = source_of(&k);
+        let f = in_state(Some("on"));
+        let mut r = Renderer::bare();
+        let img = themed_art().render(&mut r, Some(&k), Some(LiveView::new(&f, &s)), &themed(), 72, false);
+        assert_eq!(px(&img, 1, 1), RED);
+        let plain = Style { follow_theme: false, ..Default::default() };
+        let img = themed_art().render(&mut r, Some(&k), Some(LiveView::new(&f, &s)), &plain, 72, false);
+        assert_eq!(px(&img, 1, 1), alert::FALLBACK_CRIT, "a style that doesn't follow the theme");
     }
 }

@@ -5,6 +5,7 @@
 //! flattened `extra`, so `KeyConfig` is untouched and other omadeck versions keep it on save.
 
 pub mod clock;
+pub mod state;
 
 use std::time::Duration;
 
@@ -12,6 +13,8 @@ use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 
 use crate::config::KeyConfig;
+
+pub use state::States;
 
 /// Repaints per second when a source doesn't say.
 pub const DEFAULT_MAX_FPS: f32 = 4.0;
@@ -31,6 +34,9 @@ pub struct LiveSource {
     /// How the face is drawn (see `docs/design/key-art.md`). Changing it doesn't restart the
     /// source.
     pub look: Look,
+    /// The key's faces by state (`[key.states.NAME]`, see `docs/design/state-keys.md`). Not part
+    /// of the source's feed: changing them doesn't restart it.
+    pub states: States,
 }
 
 /// How a live face is drawn: options that don't change what the source runs.
@@ -79,7 +85,11 @@ pub enum SourceKind {
 impl LiveSource {
     /// The key's source: `None` if it has none, an error if its table is malformed.
     pub fn of(key: &KeyConfig) -> Option<Result<Self>> {
-        key.extra.get("source").map(Self::parse)
+        key.extra.get("source").map(|v| {
+            let mut source = Self::parse(v)?;
+            source.states = States::of(key)?;
+            Ok(source)
+        })
     }
 
     pub fn parse(v: &toml::Value) -> Result<Self> {
@@ -152,7 +162,7 @@ impl LiveSource {
             None => false,
             Some(v) => v.as_bool().ok_or_else(|| anyhow!("`tint_value` should be true or false"))?,
         };
-        Ok(Self { kind, max_fps, caption, look: Look { display, warn, crit, tint_value } })
+        Ok(Self { kind, max_fps, caption, look: Look { display, warn, crit, tint_value }, states: States::default() })
     }
 
     /// Whether `other` runs the same thing (and so can keep running, with its history), even
@@ -281,6 +291,8 @@ pub struct LiveFace {
     /// 0–1: a bar along the bottom edge.
     pub progress: Option<f32>,
     pub progress_color: Option<String>,
+    /// The state a state key is in: picks its `[key.states.NAME]` face.
+    pub state: Option<String>,
 }
 
 impl LiveFace {
@@ -364,7 +376,8 @@ mod tests {
                 kind: SourceKind::Cpu { interval: Duration::from_secs(1) },
                 max_fps: 4.0,
                 caption: None,
-                look: Look::default()
+                look: Look::default(),
+                states: States::default()
             }
         );
         assert_eq!(s.min_gap(), Duration::from_millis(250));
@@ -375,7 +388,8 @@ mod tests {
                 kind: SourceKind::Cpu { interval: Duration::from_millis(500) },
                 max_fps: 2.0,
                 caption: None,
-                look: Look::default()
+                look: Look::default(),
+                states: States::default()
             }
         );
     }
@@ -597,6 +611,55 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn a_line_can_name_a_state_alone_or_with_other_fields() {
+        let f = LiveFace::from_line(r#"{"state": "on"}"#).unwrap();
+        assert_eq!(f, LiveFace { state: Some("on".into()), ..Default::default() });
+        let f = LiveFace::from_line(r#"{"state": "off", "text": "42%"}"#).unwrap();
+        assert_eq!((f.state.as_deref(), f.text.as_deref()), (Some("off"), Some("42%")));
+    }
+
+    const STATE_KEY: &str = "[[key]]\nindex = 10\nglyph = \"f075f\"\n\n[key.action]\ntype = \"app\"\n\
+                             command = \"omarchy audio output volume mute-toggle\"\n\n[key.source]\n\
+                             type = \"command\"\ncommand = \"live/mute-watch.sh\"\n\n[key.states.on]\n\
+                             glyph = \"f075f\"\nbackground = \"error\"\n\n[key.states.off]\nglyph = \"f057e\"\n";
+
+    #[test]
+    fn a_sources_states_are_read_from_the_key() {
+        let cfg = Config::parse(STATE_KEY).unwrap();
+        let s = LiveSource::of(cfg.keys.get(10).unwrap()).unwrap().unwrap();
+        assert_eq!(s.states.get(Some("off")).unwrap().glyph.as_deref(), Some("f057e"));
+        assert!(source("type = \"cpu\"").unwrap().states.is_empty());
+    }
+
+    #[test]
+    fn states_survive_a_save_unchanged() {
+        let cfg = Config::parse(STATE_KEY).unwrap();
+        let path = std::env::temp_dir().join(format!("omadeck-test-{}-states-save.toml", std::process::id()));
+        let saved = cfg.save_to(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let again = Config::parse(&saved).unwrap();
+        assert_eq!(again, cfg);
+        assert_eq!(again.keys.get(10).unwrap().extra.get("states"), cfg.keys.get(10).unwrap().extra.get("states"));
+    }
+
+    #[test]
+    fn a_malformed_states_table_makes_the_key_draw_as_configured() {
+        let cfg = Config::parse(&STATE_KEY.replace("background = \"error\"", "background = \"reddish\"")).unwrap();
+        let e = LiveSource::of(cfg.keys.get(10).unwrap()).unwrap().unwrap_err();
+        assert!(e.to_string().contains("states.on.background"), "{e}");
+    }
+
+    #[test]
+    fn changing_only_the_states_keeps_the_same_feed() {
+        let a = Config::parse(STATE_KEY).unwrap();
+        let b = Config::parse(&STATE_KEY.replace("\"f057e\"", "\"f0581\"")).unwrap();
+        let (a, b) = (LiveSource::of(a.keys.get(10).unwrap()), LiveSource::of(b.keys.get(10).unwrap()));
+        let (a, b) = (a.unwrap().unwrap(), b.unwrap().unwrap());
+        assert_ne!(a, b);
+        assert!(a.same_feed(&b));
     }
 
     #[test]
