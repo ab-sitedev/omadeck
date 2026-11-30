@@ -25,6 +25,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(60);
 const MAX_LINE: usize = 64 * 1024;
 /// How long `omadeckd snapshot` waits for a command's first line.
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(3);
+/// A stopped command that's still around this long after SIGTERM gets SIGKILL.
+const KILL_AFTER: Duration = Duration::from_secs(2);
 
 /// A running command source. Dropping it stops the command.
 pub struct Running {
@@ -39,8 +41,34 @@ impl Drop for Running {
         self.stop.take();
         // … and ends a run in progress (its stdout closes, so the reader returns).
         if let Some(g) = *self.group.lock().unwrap() {
-            kill_group(g, libc::SIGTERM);
+            terminate(g);
         }
+    }
+}
+
+impl Running {
+    /// Stop at once with SIGKILL, for a one-off sample whose process is about to exit.
+    fn kill_now(self) {
+        if let Some(g) = *self.group.lock().unwrap() {
+            kill_group(g, libc::SIGKILL);
+        }
+    }
+}
+
+/// Ask a command's process group to stop, and make sure it does: whatever is still in the
+/// group `KILL_AFTER` later (a script that ignores SIGTERM) is killed. The wait happens on its
+/// own thread, so stopping a source never holds up the deck.
+fn terminate(group: i32) {
+    kill_group(group, libc::SIGTERM);
+    let reaper = move || {
+        std::thread::sleep(KILL_AFTER);
+        if group_alive(group) {
+            log::warn!("a live command (process group {group}) ignored SIGTERM; killing it");
+            kill_group(group, libc::SIGKILL);
+        }
+    };
+    if std::thread::Builder::new().name("live-kill".into()).spawn(reaper).is_err() {
+        kill_group(group, libc::SIGKILL);
     }
 }
 
@@ -49,6 +77,12 @@ fn kill_group(group: i32, signal: i32) {
     unsafe {
         libc::kill(-group, signal);
     }
+}
+
+/// Whether any process is left in the group (signal 0 only checks).
+fn group_alive(group: i32) -> bool {
+    // SAFETY: as in `kill_group`; signal 0 sends nothing.
+    unsafe { libc::kill(-group, 0) == 0 }
 }
 
 /// How long to wait before the first run. An interval source whose last result (from an
@@ -77,7 +111,7 @@ pub fn sample_once(index: u8, command: &str, interval: Option<Duration>) -> Opti
     let (tx, rx) = mpsc::channel();
     let running = start(command, interval, None, Sink { tx, id: 0, index }).ok()?;
     let face = rx.recv_timeout(SNAPSHOT_WAIT).ok().map(|m| m.face);
-    drop(running);
+    running.kill_now();
     face
 }
 
@@ -172,7 +206,7 @@ impl Supervisor {
         *self.group.lock().unwrap() = Some(group);
         // Stopped between the spawn and the line above: nobody else will end this run.
         if self.stop_requested() {
-            kill_group(group, libc::SIGTERM);
+            terminate(group);
         }
         let mut out = BufReader::new(child.stdout.take().expect("stdout is piped"));
         let mut unwanted = false;
@@ -292,6 +326,23 @@ mod tests {
         let r = start("echo hi", Some(Duration::from_secs(3600)), None, sink).unwrap();
         assert_eq!(next_text(&rx), "hi");
         drop(r);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).err(), Some(RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn a_command_that_ignores_sigterm_is_killed() {
+        let (sink, rx) = sink();
+        let r = start("trap '' TERM; echo $$; sleep 30", None, None, sink).unwrap();
+        let pid: u32 = next_text(&rx).parse().expect("the shell's pid");
+        let stopped = Instant::now();
+        drop(r);
+        let deadline = stopped + KILL_AFTER + Duration::from_secs(5);
+        while alive(pid) {
+            assert!(Instant::now() < deadline, "the command outlived SIGKILL");
+            std::thread::yield_now();
+        }
+        assert!(stopped.elapsed() >= KILL_AFTER, "it was meant to shrug off SIGTERM");
+        // Its supervisor got out too, rather than waiting on the sleep.
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).err(), Some(RecvTimeoutError::Disconnected));
     }
 

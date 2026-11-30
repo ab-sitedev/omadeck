@@ -80,7 +80,17 @@ Each line on stdout is one update. A JSON object, every field optional:
   says nothing.
 - Unknown fields are ignored, so newer scripts keep working on older daemons.
 - Lines are cut at 64 KiB. stderr goes to the journal. The command runs in its own process
-  group, which is killed when the key stops being live.
+  group. When the key stops being live the group gets SIGTERM, and whatever is still in it
+  2 s later (a script that ignores SIGTERM) gets SIGKILL. `omadeckd snapshot` kills at once.
+- **Environment.** Commands inherit the daemon's environment, which under the systemd user
+  service is the user manager's, not your shell's. `PATH` may not include `~/.local/bin` or
+  anything your shell profile adds, so use full paths (or `~/…`, which `sh` expands) for your
+  own tools, or `systemctl --user set-environment PATH=…` / `environment.d`. Running the
+  command by hand in a terminal is not a faithful test; `systemctl --user show-environment`
+  shows what it will get.
+- **No timeout yet.** An interval run that hangs is never killed: the key keeps its last face
+  and no further runs start until it exits (or the key stops being live). A per-run timeout
+  (`timeout_ms`, default a little under `interval_ms`) is planned.
 
 `examples/live/weather.sh` is a complete example (wttr.in temperature and sky glyph, the city
 as caption).
@@ -165,6 +175,7 @@ as caption).
   app's previews mirror the deck.
 - AMD/Intel GPU via `/sys/class/drm/card*/device/gpu_busy_percent`.
 - Sharing one `nvidia-smi` between several GPU keys.
+- A per-run timeout for interval commands.
 
 ## Tests
 
@@ -181,6 +192,7 @@ as caption).
 | `live`: `returning_to_a_page_shows_its_last_face_at_once`, `a_source_is_told_when_its_key_last_reported`, `a_reconnected_deck_shows_the_last_faces_at_once`, `the_last_face_is_forgotten_when_the_source_changes`, `a_key_on_another_page_does_not_get_this_pages_face` | 6 |
 | `live/command`: `a_long_running_command_sends_each_line`, `an_interval_command_is_run_again`, `a_long_running_command_that_exits_is_restarted`, `stopping_a_command_kills_its_whole_process_group`, `a_source_waiting_between_runs_stops_at_once`, `an_overlong_line_is_cut_and_the_next_line_still_read` | command source, 4 |
 | `live/command`: `a_fresh_result_is_not_fetched_again_on_page_entry` | 6 |
+| `live/command`: `a_command_that_ignores_sigterm_is_killed` | command source |
 | `live/cpu`: `cpu_usage_is_busy_time_over_total_time`, `iowait_counts_as_idle`, `guest_time_is_not_counted_twice`, `counters_that_go_backwards_read_as_idle`, `a_stat_file_without_a_cpu_line_is_not_read`, `the_cpu_face_shows_a_whole_percent_and_a_bar` | cpu source |
 | `live/ticker`: `a_ticker_sends_what_it_samples`, `a_ticker_stops_when_its_handle_is_dropped` | 4 |
 
