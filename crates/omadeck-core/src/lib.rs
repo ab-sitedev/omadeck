@@ -5,6 +5,7 @@ pub mod action;
 pub mod config;
 pub mod device;
 pub mod ipc;
+pub mod live;
 pub mod paths;
 pub mod render;
 pub mod theme;

@@ -3,11 +3,14 @@
 
 mod hold;
 mod hub;
+mod live;
 mod nav;
 mod scan;
+mod sched;
 mod status;
 mod worker;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +26,7 @@ use omadeck_core::{Action, Config, DeckInfo, Renderer, action, paths};
 
 use hold::Hold;
 use hub::Hub;
+use live::Live;
 use nav::Nav;
 use scan::ScanLog;
 use worker::Worker;
@@ -173,6 +177,10 @@ fn run() -> Result<()> {
     let mut cfg = load_config();
     let mut renderer = Renderer::new(&cfg.style);
     let mut nav = Nav::default();
+    let mut live = Live::new();
+    live.reconcile(&cfg, nav.current());
+    // Keys held down right now, so a live repaint keeps the pressed look.
+    let mut pressed: HashSet<u8> = HashSet::new();
     // A page the configurator asked for that isn't in the config yet (it saves a moment later).
     let mut wanted_page: Option<String> = None;
     log::info!("theme: {}", renderer.theme.name);
@@ -236,8 +244,9 @@ fn run() -> Result<()> {
             if moved {
                 hub.publish(Event::PageChanged { page: nav.current().map(str::to_string) });
             }
+            live.reconcile(&cfg, nav.current());
             if let Some(d) = &deck
-                && let Err(e) = paint_all(d, &cfg, nav.current(), &mut renderer)
+                && let Err(e) = paint_all(d, &cfg, nav.current(), &mut renderer, &mut live)
             {
                 log::warn!("repaint failed: {e}");
             }
@@ -257,7 +266,7 @@ fn run() -> Result<()> {
                 Some(p) if !cfg.has_page(&p) => wanted_page = Some(p),
                 page => {
                     if nav.go(page.as_deref()) {
-                        show_page(deck.as_ref(), &cfg, &nav, &mut renderer, &hub);
+                        show_page(deck.as_ref(), &cfg, &nav, &mut renderer, &mut live, &hub);
                     }
                 }
             }
@@ -268,10 +277,15 @@ fn run() -> Result<()> {
             hub.publish(Event::ActionFailed { index: i, message });
         }
 
+        live.pump();
+        if let Some(d) = &deck {
+            paint_due(d, &cfg, nav.current(), &mut renderer, &mut live, &pressed);
+        }
+
         let Some(d) = &deck else {
             if last_scan.is_none_or(|t| t.elapsed() >= SCAN_INTERVAL) {
                 last_scan = Some(Instant::now());
-                let event = match connect(&mut hid, &cfg, nav.current(), &mut renderer) {
+                let event = match connect(&mut hid, &cfg, nav.current(), &mut renderer, &mut live) {
                     Scan::Opened(d) => {
                         scan_log.cleared();
                         let ev = Event::Connected { deck: d.info.clone() };
@@ -304,7 +318,8 @@ fn run() -> Result<()> {
                 for u in updates {
                     match u {
                         DeviceStateUpdate::ButtonDown(i) => {
-                            paint(d, &cfg, nav.current(), &mut renderer, i, true);
+                            pressed.insert(i);
+                            paint(d, &cfg, nav.current(), &mut renderer, &mut live, i, true);
                             hub.publish(Event::KeyDown { index: i, page: nav.current().map(str::to_string) });
                             let k = cfg.key(nav.current(), i);
                             if let Some(missed) = hold.press(i, k.and_then(|k| k.on_release.as_ref())) {
@@ -322,7 +337,7 @@ fn run() -> Result<()> {
                                 }
                             };
                             match moved {
-                                Ok(true) => show_page(Some(d), &cfg, &nav, &mut renderer, &hub),
+                                Ok(true) => show_page(Some(d), &cfg, &nav, &mut renderer, &mut live, &hub),
                                 Ok(false) => {}
                                 Err(e) => {
                                     log::warn!("key {i}: {e:#}");
@@ -331,7 +346,8 @@ fn run() -> Result<()> {
                             }
                         }
                         DeviceStateUpdate::ButtonUp(i) => {
-                            paint(d, &cfg, nav.current(), &mut renderer, i, false);
+                            pressed.remove(&i);
+                            paint(d, &cfg, nav.current(), &mut renderer, &mut live, i, false);
                             hub.publish(Event::KeyUp { index: i });
                             if let Some(a) = hold.release(i) {
                                 log::info!("key {i} released: {}", a.summary());
@@ -350,6 +366,7 @@ fn run() -> Result<()> {
                     fire(&worker, &hub, i, &a);
                 }
                 deck = None;
+                pressed.clear();
                 last_scan = None;
                 hub.publish(Event::Disconnected);
             }
@@ -415,7 +432,7 @@ enum Scan {
 
 // elgato-streamdeck hands out its reader via `Arc<Self>`; everything stays on this thread.
 #[allow(clippy::arc_with_non_send_sync)]
-fn connect(hid: &mut HidApi, cfg: &Config, page: Option<&str>, renderer: &mut Renderer) -> Scan {
+fn connect(hid: &mut HidApi, cfg: &Config, page: Option<&str>, renderer: &mut Renderer, live: &mut Live) -> Scan {
     if let Err(e) = device::refresh_device_list(hid) {
         return Scan::Failed { problem: format!("hidapi refresh: {e}"), model: None };
     }
@@ -438,41 +455,65 @@ fn connect(hid: &mut HidApi, cfg: &Config, page: Option<&str>, renderer: &mut Re
         serial,
         deck.dev.firmware_version().unwrap_or_default()
     );
-    if let Err(e) = paint_all(&deck, cfg, page, renderer) {
+    if let Err(e) = paint_all(&deck, cfg, page, renderer, live) {
         log::warn!("initial paint failed: {e}");
     }
     Scan::Opened(deck)
 }
 
 /// Repaint the deck after `nav` moved to another page, and tell the configurators.
-fn show_page(d: Option<&Deck>, cfg: &Config, nav: &Nav, renderer: &mut Renderer, hub: &Hub) {
+fn show_page(d: Option<&Deck>, cfg: &Config, nav: &Nav, renderer: &mut Renderer, live: &mut Live, hub: &Hub) {
     log::info!("page: {}", nav.current().unwrap_or(omadeck_core::HOME));
+    live.reconcile(cfg, nav.current());
     if let Some(d) = d
-        && let Err(e) = paint_all(d, cfg, nav.current(), renderer)
+        && let Err(e) = paint_all(d, cfg, nav.current(), renderer, live)
     {
         log::warn!("repaint failed: {e}");
     }
     hub.publish(Event::PageChanged { page: nav.current().map(str::to_string) });
 }
 
-fn paint_all(d: &Deck, cfg: &Config, page: Option<&str>, renderer: &mut Renderer) -> Result<()> {
+fn paint_all(d: &Deck, cfg: &Config, page: Option<&str>, renderer: &mut Renderer, live: &mut Live) -> Result<()> {
     d.dev.set_brightness(cfg.brightness)?;
     for i in 0..d.kind.key_count() {
-        write_key(d, cfg, page, renderer, i, false)?;
+        write_key(d, cfg, page, renderer, live, i, false)?;
     }
     d.dev.flush()?;
     Ok(())
 }
 
-fn paint(d: &Deck, cfg: &Config, page: Option<&str>, renderer: &mut Renderer, i: u8, pressed: bool) {
-    if let Err(e) = write_key(d, cfg, page, renderer, i, pressed).and_then(|_| Ok(d.dev.flush()?)) {
+fn paint(d: &Deck, cfg: &Config, page: Option<&str>, renderer: &mut Renderer, live: &mut Live, i: u8, pressed: bool) {
+    if let Err(e) = write_key(d, cfg, page, renderer, live, i, pressed).and_then(|_| Ok(d.dev.flush()?)) {
         log::warn!("paint key {i}: {e}");
     }
 }
 
-fn write_key(d: &Deck, cfg: &Config, page: Option<&str>, renderer: &mut Renderer, i: u8, pressed: bool) -> Result<()> {
-    let face = renderer.render(cfg.key(page, i), &cfg.style, d.info.key_size, pressed);
-    d.dev.set_button_image(i, image::DynamicImage::ImageRgba8(face))?;
+/// Repaint the live keys whose face changed and whose cap allows it, with one flush.
+fn paint_due(d: &Deck, cfg: &Config, page: Option<&str>, renderer: &mut Renderer, live: &mut Live, held: &HashSet<u8>) {
+    let due: Vec<u8> = live.due(Instant::now()).into_iter().filter(|i| *i < d.kind.key_count()).collect();
+    if due.is_empty() {
+        return;
+    }
+    log::debug!("live repaint: keys {due:?}");
+    let res = due.iter().try_for_each(|&i| write_key(d, cfg, page, renderer, live, i, held.contains(&i)));
+    if let Err(e) = res.and_then(|_| Ok(d.dev.flush()?)) {
+        log::warn!("live repaint: {e}");
+    }
+}
+
+fn write_key(
+    d: &Deck,
+    cfg: &Config,
+    page: Option<&str>,
+    renderer: &mut Renderer,
+    live: &mut Live,
+    i: u8,
+    pressed: bool,
+) -> Result<()> {
+    let (face, glyph) = live.face(i).map_or((None, None), |(f, g)| (Some(f), g));
+    let img = renderer.render_live(cfg.key(page, i), face, glyph, &cfg.style, d.info.key_size, pressed);
+    d.dev.set_button_image(i, image::DynamicImage::ImageRgba8(img))?;
+    live.painted(i, Instant::now());
     Ok(())
 }
 
@@ -482,12 +523,21 @@ fn snapshot(out: &Path, page: Option<&str>) -> Result<()> {
     let keys = cfg.page(page).with_context(|| format!("no page named {}", page.unwrap_or_default()))?;
     let info = device::detect().into_iter().next().unwrap_or_else(DeckInfo::fallback);
     let mut renderer = Renderer::new(&cfg.style);
+    // One sample of each live key, so the picture matches the deck.
+    let live: std::collections::HashMap<u8, _> = keys
+        .iter()
+        .filter_map(|k| {
+            let source = omadeck_core::live::LiveSource::of(k)?.ok()?;
+            Some((k.index, (live::sample_once(&source)?, source.default_glyph())))
+        })
+        .collect();
     let size = 144u32;
     let gap = 18u32;
     let (w, h) = (info.cols as u32 * (size + gap) + gap, info.rows as u32 * (size + gap) + gap);
     let mut canvas = image::RgbaImage::from_pixel(w, h, image::Rgba([10, 10, 12, 255]));
     for i in 0..info.key_count() {
-        let face = renderer.render(keys.get(i), &cfg.style, size, false);
+        let (lf, glyph) = live.get(&i).map_or((None, None), |(f, g)| (Some(f), *g));
+        let face = renderer.render_live(keys.get(i), lf, glyph, &cfg.style, size, false);
         let (r, c) = (i as u32 / info.cols as u32, i as u32 % info.cols as u32);
         image::imageops::overlay(&mut canvas, &face, (gap + c * (size + gap)) as i64, (gap + r * (size + gap)) as i64);
     }

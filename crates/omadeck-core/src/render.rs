@@ -156,7 +156,7 @@ impl Renderer {
     }
 
     /// Pressed state: face shrinks inside an accent ring for tactile feedback.
-    fn pressed(&self, face: RgbaImage, bg: Rgb, size: u32) -> RgbaImage {
+    pub(crate) fn pressed(&self, face: RgbaImage, bg: Rgb, size: u32) -> RgbaImage {
         let mut out = solid(size, bg.mix(Rgb(0, 0, 0), 0.4));
         let inner = (size as f32 * 0.84) as u32;
         let small = imageops::resize(&face, inner, inner, FilterType::Triangle);
